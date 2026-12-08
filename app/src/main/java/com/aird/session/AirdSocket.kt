@@ -7,6 +7,7 @@ import android.os.Handler
 import android.os.Looper
 import android.webkit.CookieManager
 import com.aird.ServerStore
+import com.aird.auth.AuthFlow
 import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
@@ -28,6 +29,7 @@ object AirdSocket {
     fun start(context: Context) {
         val app = context.applicationContext
         appContext = app
+        AuthFlow.remember(app)
         running = true
         registerNetworkCallback(app)
         connect(app)

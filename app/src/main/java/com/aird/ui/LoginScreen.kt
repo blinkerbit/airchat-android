@@ -14,11 +14,16 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,7 +34,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.aird.ServerStore
+import com.aird.auth.AuthFlow
+import com.aird.auth.SignInState
 import com.aird.session.Session
 import com.aird.ui.pressScale
 import kotlinx.coroutines.launch
@@ -49,53 +57,99 @@ private const val LOGIN_FIT = """
 @Composable
 fun LoginScreen(onSignedIn: () -> Unit) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
     var server by remember { mutableStateOf(ServerStore.get(context)) }
     var browsing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
+    val state by AuthFlow.state.collectAsState()
+
+    // Back from the browser: if sign-in was not finished there, say so.
+    LifecycleResumeEffect(Unit) {
+        AuthFlow.returnedToApp()
+        onPauseOrDispose { }
+    }
 
     if (browsing) {
         BrowserLogin(onSignedIn = onSignedIn, onClose = { browsing = false })
         return
     }
 
+    val busy = state == SignInState.Opening || state == SignInState.Finishing
+    val message = error.ifEmpty { (state as? SignInState.Failed)?.message.orEmpty() }
+    val label = when (state) {
+        SignInState.Opening -> "Opening sign-in…"
+        SignInState.Finishing -> "Finishing sign-in…"
+        SignInState.Waiting -> "Open sign-in again"
+        is SignInState.Failed -> "Try again"
+        SignInState.Idle -> "Sign in"
+    }
+
     Column(Modifier.fillMaxSize().padding(24.dp)) {
         Text("aird chat", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.SemiBold)
         Spacer(Modifier.height(8.dp))
-        Text("Sign in with the same Aird account you use on the desktop. Chat, voice, and video stay in this app.")
+        Text(
+            "Sign in with your Aird account. Your browser opens for this, so your passkey and " +
+                "saved passwords work. Chat, voice, and video stay in this app.",
+        )
         Spacer(Modifier.height(24.dp))
         OutlinedTextField(
             value = server,
-            onValueChange = { server = it },
+            onValueChange = {
+                server = it
+                error = ""
+                AuthFlow.clearMessage()
+            },
             modifier = Modifier.fillMaxWidth(),
             label = { Text("Server") },
             singleLine = true,
+            enabled = !busy,
         )
-        if (error.isNotEmpty()) {
-            Text(error, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(top = 8.dp))
+        if (message.isNotEmpty()) {
+            Text(message, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(top = 8.dp))
+        } else if (state == SignInState.Waiting) {
+            Text(
+                "Finish signing in in your browser.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp),
+            )
         }
         Spacer(Modifier.height(16.dp))
-        SignInButton(server, onInvalid = { error = "Enter a full http or https address." }, onOpen = { browsing = true })
+        SignInButton(label = label, busy = busy) {
+            val value = server.ifBlank { ServerStore.get(context) }
+            if (!ServerStore.isValid(value)) {
+                error = "Enter a full http or https address."
+                return@SignInButton
+            }
+            val address = ServerStore.normalize(value)
+            ServerStore.set(context, address)
+            server = address
+            error = ""
+            scope.launch {
+                // An older Aird without the app sign-in still uses the in-app web sign-in.
+                if (!AuthFlow.begin(context, address)) browsing = true
+            }
+        }
     }
 }
 
 @Composable
-private fun SignInButton(server: String, onInvalid: () -> Unit, onOpen: () -> Unit) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+private fun SignInButton(label: String, busy: Boolean, onClick: () -> Unit) {
     val press = remember { MutableInteractionSource() }
     Button(
-        onClick = {
-            val value = server.ifBlank { ServerStore.get(context) }
-            if (!ServerStore.isValid(value)) {
-                onInvalid()
-                return@Button
-            }
-            ServerStore.set(context, value)
-            onOpen()
-        },
+        onClick = onClick,
+        enabled = !busy,
         modifier = Modifier.fillMaxWidth().then(pressScale(press)),
         interactionSource = press,
     ) {
-        Text("Sign in")
+        if (busy) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = LocalContentColor.current,
+            )
+            Spacer(Modifier.width(10.dp))
+        }
+        Text(label)
     }
 }
 

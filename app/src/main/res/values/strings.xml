@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name">Aird Chat</string>
     <string name="server_title">Aird server</string>
-    <string name="server_hint">https://dx6si.aiccloud.online</string>
+    <string name="server_hint">https://myaird.com</string>
     <string name="server_help">The address you already open in the browser. Authentik signs you in first, then Aird.</string>
     <string name="server_continue">Continue</string>
     <string name="server_invalid">Enter a full http or https address.</string>

@@ -60,6 +60,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-process:2.8.7")
     implementation("io.coil-kt:coil-gif:2.7.0")
     implementation("io.livekit:livekit-android:2.18.2")
+    implementation("androidx.browser:browser:1.8.0")
     val media3 = "1.8.0"
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-ui:$media3")

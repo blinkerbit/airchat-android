@@ -2,16 +2,20 @@ package com.aird.session
 
 import android.webkit.CookieManager
 import com.aird.ServerStore
+import com.aird.auth.AuthFlow
+import com.aird.auth.AuthUrls
 import android.content.Context
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.Cookie
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
+import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
+import okhttp3.Response
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.io.File
@@ -29,6 +33,7 @@ object AirdHttp {
     private val jsonType = "application/json; charset=utf-8".toMediaType()
     val client: OkHttpClient = OkHttpClient.Builder()
         .cookieJar(AndroidCookieJar())
+        .addInterceptor(BearerInterceptor())
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(40, TimeUnit.SECONDS)
         .build()
@@ -88,6 +93,7 @@ object AirdHttp {
         }
 
     fun absolute(context: Context, path: String): String {
+        AuthFlow.remember(context)
         if (path.startsWith("http")) return path
         return ServerStore.get(context) + path
     }
@@ -98,6 +104,34 @@ object AirdHttp {
         return URLDecoder.decode(match.groupValues[1], "UTF-8").trim().trim('"')
     }
 }
+
+/**
+ * Adds this phone's Authentik token, so the proxy in front of Aird lets the request through.
+ * Requests without a token (an older server signed in through the web view) pass unchanged.
+ */
+private class BearerInterceptor : Interceptor {
+    override fun intercept(chain: Interceptor.Chain): Response {
+        val original = chain.request()
+        val token = if (original.header("Authorization") == null) AuthFlow.tokenFor(original.url) else null
+        if (token == null) return chain.proceed(original)
+        val response = chain.proceed(original.withBearer(token))
+        if (!AuthUrls.isSignInPath(response.request.url.encodedPath)) return response
+        // The proxy sent us to the sign-in page: renew the token once, then give up.
+        val fresh = AuthFlow.refreshAfterRejection(token)
+        if (fresh == null) {
+            AuthFlow.expire()
+            return response
+        }
+        if (original.body?.isOneShot() == true) return response
+        response.close()
+        val retry = chain.proceed(original.withBearer(fresh))
+        if (AuthUrls.isSignInPath(retry.request.url.encodedPath)) AuthFlow.expire()
+        return retry
+    }
+}
+
+private fun Request.withBearer(token: String): Request =
+    newBuilder().header("Authorization", "Bearer $token").build()
 
 private class AndroidCookieJar : CookieJar {
     override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {

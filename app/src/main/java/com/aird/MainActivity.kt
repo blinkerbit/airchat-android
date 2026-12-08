@@ -48,6 +48,7 @@ import com.aird.session.Session
 import com.aird.theme.AirdPalettes
 import com.aird.theme.ThemeStore
 import com.aird.ui.LoginScreen
+import com.aird.auth.AuthFlow
 import com.aird.ui.theme.AirdTheme
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -83,6 +84,7 @@ class MainActivity : ComponentActivity() {
             )
         }
         AppForeground.install()
+        AuthFlow.remember(this)
         ThemeStore.load(this)
         ContextCompat.registerReceiver(
             this,
