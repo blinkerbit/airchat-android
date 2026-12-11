@@ -1,11 +1,17 @@
 package com.aird.chat.data
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
 import android.provider.OpenableColumns
+import androidx.core.content.FileProvider
 import com.aird.AppForeground
+import com.aird.ChatBubbleActivity
 import com.aird.chat.model.ChatAttachment
 import com.aird.chat.model.ChatMessage
 import com.aird.chat.model.ChatPin
@@ -13,23 +19,45 @@ import com.aird.chat.model.Conversation
 import com.aird.chat.model.Member
 import com.aird.chat.model.Reaction
 import com.aird.chat.model.ReadReceipt
-import com.aird.chat.model.SearchHit
 import com.aird.chat.model.nowIso
+import com.aird.chat.model.previewText
+import com.aird.core.transfer.RangeUpload
+import com.aird.data.db.LocalStore
+import com.aird.data.db.toEntity
+import com.aird.data.db.toModel
 import com.aird.session.AirdHttp
+import com.aird.session.AirdResponse
 import com.aird.session.AirdSocket
 import com.aird.session.Session
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.ConcurrentHashMap
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
+import okio.source
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.net.URLEncoder
 
 object ChatRepository {
@@ -57,9 +85,6 @@ object ChatRepository {
     private val _pins = MutableStateFlow<List<ChatPin>>(emptyList())
     val pins: StateFlow<List<ChatPin>> = _pins
 
-    private val _searchResults = MutableStateFlow<List<SearchHit>>(emptyList())
-    val searchResults: StateFlow<List<SearchHit>> = _searchResults
-
     private val _uploading = MutableStateFlow(false)
     val uploading: StateFlow<Boolean> = _uploading
 
@@ -72,11 +97,48 @@ object ChatRepository {
     private val _pendingOpen = MutableStateFlow("")
     val pendingOpen: StateFlow<String> = _pendingOpen
 
+    /** True once the chat list came from the cache or the server. */
+    private val _loaded = MutableStateFlow(false)
+    val loaded: StateFlow<Boolean> = _loaded
+
+    private val _refreshing = MutableStateFlow(false)
+    val refreshing: StateFlow<Boolean> = _refreshing
+
+    /** Who is typing in each chat, for the chat list. */
+    private val _typingIn = MutableStateFlow<Map<String, String>>(emptyMap())
+    val typingIn: StateFlow<Map<String, String>> = _typingIn
+    private val typingClears = ConcurrentHashMap<String, kotlinx.coroutines.Job>()
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val events = CoroutineScope(SupervisorJob() + Dispatchers.Default.limitedParallelism(1))
     private val gate = Any()
+    private val jobGate = Any()
+    private var refreshJob: Job? = null
+    private var conversationsJob: Job? = null
+    private val persistJobs = HashMap<String, Job>()
+    @Volatile private var warmUser = ""
     private val mentionPattern = Regex("@([A-Za-z0-9_.\\-@]+)")
     private var lastTyping = 0L
     private var typingClear: kotlinx.coroutines.Job? = null
+    @Volatile private var appContext: Context? = null
+    private val flushLock = Mutex()
+    private val decryptRetry = Mutex()
+    private val sendLocks = ConcurrentHashMap<String, Mutex>()
+    private val networkGate = Any()
+    @Volatile private var networkRegistered = false
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            val ctx = appContext ?: return
+            scope.launch { flushOutbox(ctx) }
+        }
+
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return
+            val ctx = appContext ?: return
+            scope.launch { flushOutbox(ctx) }
+        }
+    }
 
     fun requestOpen(conversationId: String) {
         _pendingOpen.value = conversationId
@@ -89,14 +151,102 @@ object ChatRepository {
     suspend fun prepare(context: Context) {
         val me = Session.username.value
         if (me.isEmpty()) return
+        rememberApp(context)
+        warmStart(context)
+        watchNetwork(context)
         try {
             ChatE2E.prepare(context, me)
         } catch (err: Exception) {
             _error.value = err.message ?: "Encryption is not ready"
         }
+        flushOutbox(context)
     }
 
-    suspend fun refresh(context: Context, quiet: Boolean = false) {
+    /** Paint the last known chat list, drafts and outbox before the network answers. */
+    suspend fun warmStart(context: Context) {
+        val me = Session.username.value
+        if (me.isEmpty() || warmUser == me) return
+        rememberApp(context)
+        LocalStore.revive(me)
+        OutboxStore.attach(context, me)
+        DraftStore.attach(context, me)
+        com.aird.data.ChatPrefsStore.attach(context, me)
+        com.aird.data.StarredStore.attach(context, me)
+        if (_conversations.value.isEmpty()) {
+            val cached = try {
+                LocalStore.db(context, me)?.conversations()?.all().orEmpty().map { it.toModel() }
+            } catch (err: Exception) {
+                if (err is kotlin.coroutines.cancellation.CancellationException) throw err
+                emptyList()
+            }
+            if (cached.isNotEmpty() && _conversations.value.isEmpty()) {
+                _conversations.value = cached
+                _loaded.value = true
+                publishUnreadBadge()
+            }
+        }
+        warmUser = me
+        persistConversations()
+    }
+
+    private fun persistConversations() {
+        synchronized(jobGate) {
+            if (conversationsJob != null) return
+            conversationsJob = scope.launch {
+                var last: List<Conversation>? = null
+                _conversations.collect { items ->
+                    if (items === last) return@collect
+                    delay(800)
+                    val ctx = appContext ?: return@collect
+                    val user = Session.username.value
+                    if (user.isEmpty() || items.isEmpty() || warmUser != user) return@collect
+                    try {
+                        LocalStore.db(ctx, user)?.conversations()?.replace(items.mapIndexed { i, c -> c.toEntity(i) })
+                        last = items
+                    } catch (err: Exception) {
+                        if (err is kotlin.coroutines.cancellation.CancellationException) throw err
+                    }
+                }
+            }
+        }
+    }
+
+    /** Coalesces bursts of events into one quiet list refresh, at most 5s late. */
+    private fun scheduleRefresh(context: Context, delayMs: Long = 1200) {
+        val app = context.applicationContext
+        synchronized(jobGate) {
+            val now = SystemClock.elapsedRealtime()
+            val waiting = refreshJob?.isActive == true && refreshWaiting
+            if (waiting && now - refreshSince > 5_000) return
+            if (!waiting) refreshSince = now
+            if (waiting) refreshJob?.cancel()
+            refreshWaiting = true
+            refreshJob = scope.launch {
+                delay(delayMs)
+                synchronized(jobGate) { refreshWaiting = false }
+                refresh(app, quiet = true)
+            }
+        }
+    }
+
+    private var refreshSince = 0L
+    private var refreshWaiting = false
+
+    /** Pull-to-refresh: shows progress until the list and the open thread are current. */
+    suspend fun pullRefresh(context: Context) {
+        if (_refreshing.value) return
+        _refreshing.value = true
+        try {
+            AirdSocket.ensureConnected()
+            refresh(context)
+            flushOutbox(context)
+        } finally {
+            _refreshing.value = false
+        }
+    }
+
+    suspend fun refresh(context: Context, quiet: Boolean = false, catchUp: Boolean = false) {
+        rememberApp(context)
         val response = try {
             AirdHttp.get(context, "/api/chat/conversations")
         } catch (err: Exception) {
@@ -114,7 +264,10 @@ object ChatRepository {
                 add(toConversation(context, item))
             }
         }
+        if (catchUp) notifyMissed(context, items)
+        ChatNotifier.remember(context, items.map { it.id to it.updatedAt })
         _conversations.value = items
+        _loaded.value = true
         val presenceMap = mutableMapOf<String, Boolean>()
         items.forEach { conv ->
             if (conv.peer.isNotEmpty()) {
@@ -128,6 +281,71 @@ object ChatRepository {
         }
         _presence.value = _presence.value + presenceMap
         _error.value = ""
+        publishUnreadBadge()
+        com.aird.widget.WidgetUpdater.onConversationsRefreshed(context)
+    }
+
+    /**
+     * The socket was down, so no live alert fired for what arrived meanwhile.
+     * Raise one for each chat that moved since we last looked.
+     */
+    private fun notifyMissed(context: Context, items: List<Conversation>) {
+        if (AppForeground.resumed()) return
+        val known = ChatNotifier.hasLedger(context)
+        items.forEach { conv ->
+            val invite = conv.request == "incoming"
+            if (conv.muted || (!invite && (conv.unread <= 0 || conv.request.isNotEmpty()))) return@forEach
+            val seen = ChatNotifier.seen(context, conv.id)
+            if (seen == null && !known) return@forEach
+            if (seen == conv.updatedAt) return@forEach
+            ChatNotifier.show(
+                context,
+                conv.id,
+                conv.name(),
+                conv.peer.ifEmpty { conv.name() },
+                if (invite) "Wants to chat" else conv.preview.ifBlank { "New message" },
+                messageId = conv.updatedAt.ifEmpty { conv.id },
+                group = conv.kind == "group",
+            )
+        }
+    }
+
+    private suspend fun stageNotificationMedia(context: Context, message: ChatMessage) {
+        if (message.mine || message.id.isEmpty() || (message.e2e && !message.decryptOk)) return
+        val attachment = message.attachments.firstOrNull() ?: return
+        val kind = attachment.mediaKind
+        if (!attachment.visual() && !attachment.voice() && kind != "video") return
+        if (attachment.url.isBlank()) return
+        val voice = attachment.voice()
+        val ext = when {
+            kind == "video" -> "mp4"
+            voice -> "m4a"
+            kind == "gif" -> "gif"
+            else -> "jpg"
+        }
+        val fallback = when {
+            kind == "video" -> "video/mp4"
+            voice -> "audio/mp4"
+            kind == "gif" -> "image/gif"
+            else -> "image/jpeg"
+        }
+        val dir = File(context.cacheDir, "chat-files").apply { mkdirs() }
+        val dest = File(dir, "notify-${message.id}.$ext")
+        try {
+            val mime = if (dest.isFile && dest.length() > 0L) {
+                fallback
+            } else {
+                AirdHttp.saveTo(context, attachment.url, dest) { bytes, total ->
+                    if (total > 8_000_000L || bytes > 8_000_000L) error("too large for a notification")
+                }.ifBlank { fallback }
+            }
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", dest)
+            ChatNotifier.attachMedia(context, message.conversationId, message.id, uri, mime)
+        } catch (err: kotlinx.coroutines.CancellationException) {
+            throw err
+        } catch (_: Exception) {
+            dest.delete()
+        }
     }
 
     suspend fun searchUsers(context: Context, query: String): List<String> {
@@ -140,34 +358,6 @@ object ChatRepository {
             for (i in 0 until array.length()) {
                 val name = array.optJSONObject(i)?.optString("username").orEmpty()
                 if (name.isNotEmpty()) add(name)
-            }
-        }
-    }
-
-    suspend fun search(context: Context, query: String) {
-        val q = query.trim()
-        if (q.length < 2) {
-            _searchResults.value = emptyList()
-            return
-        }
-        val response = AirdHttp.get(context, "/api/chat/search?q=${URLEncoder.encode(q, "UTF-8")}")
-        if (!response.ok) {
-            _error.value = "Search failed"
-            return
-        }
-        val array = response.json().optJSONArray("results") ?: JSONArray()
-        _searchResults.value = buildList {
-            for (i in 0 until array.length()) {
-                val item = array.optJSONObject(i) ?: continue
-                add(
-                    SearchHit(
-                        id = item.optString("id"),
-                        conversationId = item.optString("conversation_id"),
-                        sender = item.optString("sender_username"),
-                        snippet = plain(item.optString("snippet").ifEmpty { item.optString("body") }),
-                        createdAt = item.optString("created_at"),
-                    ),
-                )
             }
         }
     }
@@ -201,43 +391,380 @@ object ChatRepository {
         return true
     }
 
-    suspend fun open(context: Context, conversationId: String) {
-        _activeId.value = conversationId
-        _error.value = ""
-        _typing.value = ""
-        _hasMore.value = true
-        _loadingMore.value = false
-        ChatNotifier.cancel(context, conversationId)
-        val response = AirdHttp.get(context, "/api/chat/conversations/$conversationId/messages?limit=80")
+    suspend fun addMember(context: Context, conversationId: String, username: String): Boolean {
+        val name = username.trim()
+        if (conversationId.isEmpty() || name.isEmpty()) return false
+        val response = try {
+            AirdHttp.send(
+                context,
+                "/api/chat/conversations/$conversationId/members",
+                "POST",
+                JSONObject().put("username", name),
+            )
+        } catch (err: Exception) {
+            _error.value = err.message ?: "Could not add member"
+            return false
+        }
         if (!response.ok) {
-            _error.value = "Could not open this conversation"
+            _error.value = response.json().optString("error", "Could not add member")
+            return false
+        }
+        ChatE2E.clearKey(conversationId)
+        val sealed = try {
+            ChatE2E.encrypt(context, conversationId, "")
+        } catch (_: Exception) {
+            null
+        }
+        refresh(context, quiet = true)
+        if (sealed == null) _error.value = "Could not update encryption for the new member"
+        return true
+    }
+
+    suspend fun leaveGroup(context: Context, conversationId: String): Boolean {
+        val me = Session.username.value
+        if (conversationId.isEmpty() || me.isEmpty()) return false
+        val response = try {
+            AirdHttp.send(
+                context,
+                "/api/chat/conversations/$conversationId/members?username=${URLEncoder.encode(me, "UTF-8")}",
+                "DELETE",
+                JSONObject(),
+            )
+        } catch (err: Exception) {
+            _error.value = err.message ?: "Could not leave the group"
+            return false
+        }
+        if (!response.ok) {
+            _error.value = response.json().optString("error", "Could not leave the group")
+            return false
+        }
+        close()
+        ChatNotifier.cancel(context, conversationId)
+        refresh(context, quiet = true)
+        return true
+    }
+
+        suspend fun deleteConversation(context: Context, conversationId: String): Boolean {
+        if (conversationId.isEmpty()) return false
+        val response = try {
+            AirdHttp.send(
+                context,
+                "/api/chat/conversations/$conversationId",
+                "DELETE",
+                JSONObject(),
+            )
+        } catch (err: Exception) {
+            _error.value = err.message ?: "Could not delete conversation"
+            return false
+        }
+        if (!response.ok) {
+            _error.value = response.json().optString("error", "Could not delete conversation")
+            return false
+        }
+        if (_activeId.value == conversationId) close()
+        threadCache.remove(conversationId)
+        ChatThreadStore.delete(context, Session.username.value, conversationId)
+        _conversations.value = _conversations.value.filterNot { it.id == conversationId }
+        ChatNotifier.cancel(context, conversationId)
+        return true
+    }
+
+    fun clearLocalChat(conversationId: String) {
+        threadCache.remove(conversationId)
+        val user = Session.username.value
+        appContext?.let { ctx -> scope.launch { ChatThreadStore.delete(ctx, user, conversationId) } }
+        if (_activeId.value == conversationId) {
+            _messages.value = emptyList()
+        }
+    }
+
+    suspend fun open(context: Context, conversationId: String) {
+        rememberApp(context)
+        val previous = _activeId.value
+        if (previous == conversationId && _messages.value.isNotEmpty()) {
+            touchConversation(context, conversationId, unread = 0)
+            if (context !is ChatBubbleActivity) ChatNotifier.cancel(context, conversationId)
+            refreshOpen(context, conversationId, mark = true)
             return
         }
-        val root = response.json()
-        val array = root.optJSONArray("messages")
-        val me = Session.username.value
-        val items = buildList {
-            if (array != null) {
-                for (i in 0 until array.length()) {
-                    val item = array.optJSONObject(i) ?: continue
-                    add(toMessage(context, item, me))
+        if (previous.isNotEmpty()) stashThread(previous)
+        _error.value = ""
+        _typing.value = ""
+        _loadingMore.value = false
+        if (!restoreThread(conversationId)) {
+            val stored = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                ChatThreadStore.load(context, Session.username.value, conversationId)
+            }
+            if (stored == null) {
+                _messages.value = emptyList()
+                _receipts.value = emptyList()
+                _pins.value = emptyList()
+                _hasMore.value = true
+            } else {
+                _messages.value = stored.messages
+                _receipts.value = stored.receipts
+                _pins.value = stored.pins
+                _hasMore.value = stored.hasMore
+            }
+        }
+        _activeId.value = conversationId
+        touchConversation(context, conversationId, unread = 0)
+        if (context !is ChatBubbleActivity) ChatNotifier.cancel(context, conversationId)
+        refreshOpen(context, conversationId, mark = true)
+    }
+
+    private data class OpenThread(
+        val messages: List<ChatMessage>,
+        val receipts: List<ReadReceipt>,
+        val pins: List<ChatPin>,
+        val hasMore: Boolean,
+    )
+
+    private val threadCache = object : LinkedHashMap<String, OpenThread>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OpenThread>?) = size > 8
+    }
+
+    private fun stashThread(conversationId: String) {
+        if (conversationId.isEmpty() || _activeId.value != conversationId) return
+        val rows = _messages.value
+        if (rows.isEmpty()) return
+        threadCache[conversationId] = OpenThread(rows, _receipts.value, _pins.value, _hasMore.value)
+        schedulePersist(conversationId)
+    }
+
+    private fun restoreThread(conversationId: String): Boolean {
+        val cached = threadCache[conversationId] ?: return false
+        _messages.value = cached.messages
+        _receipts.value = cached.receipts
+        _pins.value = cached.pins
+        _hasMore.value = cached.hasMore
+        return true
+    }
+
+    private fun schedulePersist(conversationId: String = _activeId.value) {
+        val ctx = appContext ?: return
+        val user = Session.username.value
+        if (conversationId.isEmpty() || user.isEmpty() || conversationId != _activeId.value) return
+        val messages = _messages.value
+        val receipts = _receipts.value
+        val pins = _pins.value
+        val more = _hasMore.value
+        synchronized(jobGate) {
+            persistJobs[conversationId]?.cancel()
+            persistJobs[conversationId] = scope.launch {
+                delay(350)
+                withContext(NonCancellable) {
+                    try {
+                        ChatThreadStore.save(ctx, user, conversationId, messages, receipts, pins, more)
+                    } catch (_: Exception) {
+                    }
                 }
             }
         }
-        _messages.value = items
+    }
+
+    private suspend fun refreshOpen(context: Context, conversationId: String, mark: Boolean) {
+        val response = try {
+            AirdHttp.get(context, "/api/chat/conversations/$conversationId/messages?limit=80")
+        } catch (err: Exception) {
+            if (err is kotlin.coroutines.cancellation.CancellationException) throw err
+            if (_messages.value.isEmpty()) _error.value = "Could not open this conversation"
+            return
+        }
+        if (conversationId != _activeId.value) return
+        if (!response.ok) {
+            if (_messages.value.isEmpty()) _error.value = "Could not open this conversation"
+            return
+        }
+        applyLatest(context, conversationId, response.json(), mark)
+    }
+
+    private suspend fun applyLatest(context: Context, convId: String, root: JSONObject, mark: Boolean) {
+        val array = root.optJSONArray("messages") ?: return
+        val me = Session.username.value
+        val fresh = buildList {
+            for (i in 0 until array.length()) {
+                val item = array.optJSONObject(i) ?: continue
+                add(toMessage(context, item, me))
+            }
+        }
+        if (convId != _activeId.value) return
+        updateMessages { current ->
+            val ids = fresh.map { it.id }.toSet()
+            val first = fresh.firstOrNull()
+            val older = if (first == null) {
+                emptyList()
+            } else {
+                current.filter {
+                    !it.pending && !it.id.startsWith("local-") && it.id !in ids && it.createdAt < first.createdAt
+                }
+            }
+            val sending = current.filter { row ->
+                row.pending && fresh.none { it.mine && it.body.trim() == row.body.trim() }
+            }
+            val merged = older + fresh + sending
+            val kept = outboxTail(context, convId, fresh).filter { extra -> merged.none { it.id == extra.id } }
+            merged + kept
+        }
         _receipts.value = receiptsOf(root.optJSONArray("receipts"))
         _pins.value = pinsOf(root.optJSONArray("pins"))
-        if (items.any { it.e2e && !it.decryptOk }) {
-            AirdSocket.send(JSONObject().put("type", "chat_e2e_need_key").put("conversation_id", conversationId).toString())
+        if (fresh.any { it.e2e && !it.decryptOk }) {
+            AirdSocket.send(JSONObject().put("type", "chat_e2e_need_key").put("conversation_id", convId).toString())
         }
-        markRead(items.lastOrNull { !it.pending })
+        if (mark) markRead(fresh.lastOrNull { !it.pending })
+        stashThread(convId)
+        fillGaps(context, convId, fresh.map { it.id })
+    }
+
+    private suspend fun fillGaps(context: Context, convId: String, freshIds: List<String>) {
+        val local = _messages.value.filter {
+            it.conversationId == convId && !it.pending && !it.id.startsWith("local-") && it.msgType != "sync"
+        }
+        if (local.size < 2 || local.map { it.id } == freshIds) return
+        val untilId = local.last().id
+        var sinceId = local.first().id
+        val confirmed = mutableSetOf<String>()
+        var pages = 0
+        var covered = false
+        while (pages < 4 && convId == _activeId.value) {
+            pages += 1
+            val response = try {
+                AirdHttp.get(
+                    context,
+                    "/api/chat/conversations/$convId/messages?index=1&since_id=${enc(sinceId)}&until_id=${enc(untilId)}&limit=400",
+                )
+            } catch (err: Exception) {
+                if (err is kotlin.coroutines.cancellation.CancellationException) throw err
+                return
+            }
+            if (!response.ok || convId != _activeId.value) return
+            val body = response.json()
+            val array = body.optJSONArray("ids") ?: return
+            val complete = body.optBoolean("complete", true)
+            val server = buildList {
+                for (i in 0 until array.length()) {
+                    val row = array.optJSONObject(i) ?: continue
+                    val id = row.optString("id")
+                    if (id.isNotEmpty()) add(id to row.optString("created_at"))
+                }
+            }
+            if (server.isEmpty()) return
+            confirmed.addAll(server.map { it.first })
+            val bodies = _messages.value.filter { it.msgType != "sync" }.map { it.id }.toSet()
+            val missing = server.filter { it.first !in bodies }
+            if (missing.isNotEmpty()) {
+                updateMessages { current ->
+                    val known = current.map { it.id }.toSet()
+                    val stubs = missing.filter { it.first !in known }.map { (id, at) ->
+                        ChatMessage(
+                            id = id,
+                            conversationId = convId,
+                            sender = "",
+                            body = "",
+                            createdAt = at,
+                            mine = false,
+                            msgType = "sync",
+                        )
+                    }
+                    insertByTime(current, stubs)
+                }
+                for (chunk in missing.chunked(40)) {
+                    if (convId != _activeId.value) return
+                    val got = try {
+                        AirdHttp.get(
+                            context,
+                            "/api/chat/conversations/$convId/messages?ids=${chunk.joinToString(",") { enc(it.first) }}",
+                        )
+                    } catch (err: Exception) {
+                        if (err is kotlin.coroutines.cancellation.CancellationException) throw err
+                        continue
+                    }
+                    if (!got.ok || convId != _activeId.value) continue
+                    val me = Session.username.value
+                    val items = got.json().optJSONArray("messages") ?: JSONArray()
+                    val full = buildList {
+                        for (i in 0 until items.length()) {
+                            val item = items.optJSONObject(i) ?: continue
+                            add(toMessage(context, item, me))
+                        }
+                    }
+                    val wanted = chunk.map { it.first }.toSet()
+                    val byId = full.associateBy { it.id }
+                    updateMessages { current ->
+                        current.mapNotNull { row ->
+                            when {
+                                row.id in byId -> byId.getValue(row.id)
+                                row.msgType == "sync" && row.id in wanted -> null
+                                else -> row
+                            }
+                        }
+                    }
+                }
+            }
+            covered = complete && pages == 1
+            if (complete) break
+            val next = server.last().first
+            if (next == sinceId || next == untilId) break
+            sinceId = next
+        }
+        if (covered && convId == _activeId.value) {
+            val earliest = local.first().createdAt
+            val latest = local.last().createdAt
+            updateMessages { current ->
+                current.filter { msg ->
+                    msg.pending || msg.id.startsWith("local-") || msg.id in confirmed ||
+                        msg.createdAt < earliest || msg.createdAt > latest
+                }.filterNot { it.msgType == "sync" && it.id in confirmed }
+            }
+        }
+        if (convId == _activeId.value) stashThread(convId)
+    }
+
+    private fun enc(value: String): String = java.net.URLEncoder.encode(value, "UTF-8")
+
+    private val resyncing = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    fun resyncAsync(context: Context) {
+        val app = context.applicationContext
+        scope.launch { resync(app) }
+    }
+
+    /** Catch up after the socket was down. Keeps scroll position and loaded history. */
+    suspend fun resync(context: Context) {
+        if (!resyncing.compareAndSet(false, true)) return
+        try {
+            rememberApp(context)
+            // The service can come back on its own after the app process died.
+            if (Session.username.value.isEmpty() && !Session.probe(context)) return
+            try {
+                ChatE2E.prepare(context, Session.username.value)
+            } catch (err: Exception) {
+                if (err is kotlin.coroutines.cancellation.CancellationException) throw err
+            }
+            refresh(context, quiet = true, catchUp = true)
+            flushOutbox(context)
+            val convId = _activeId.value
+            if (convId.isEmpty()) return
+            val response = try {
+                AirdHttp.get(context, "/api/chat/conversations/$convId/messages?limit=80")
+            } catch (err: Exception) {
+                if (err is kotlin.coroutines.cancellation.CancellationException) throw err
+                return
+            }
+            if (!response.ok || convId != _activeId.value) return
+            applyLatest(context, convId, response.json(), mark = AppForeground.resumed())
+        } finally {
+            resyncing.set(false)
+        }
     }
 
     suspend fun loadMore(context: Context): Int {
         val convId = _activeId.value
         if (convId.isEmpty() || _loadingMore.value || !_hasMore.value) return 0
 
-        val oldest = _messages.value.firstOrNull { !it.pending && !it.id.startsWith("local-") } ?: return 0
+        val oldest = _messages.value.firstOrNull {
+            !it.pending && !it.id.startsWith("local-") && it.msgType != "sync"
+        } ?: return 0
 
         _loadingMore.value = true
         try {
@@ -270,6 +797,7 @@ object ChatRepository {
                         _hasMore.value = false
                         current
                     } else {
+                        if (array.length() < 50) _hasMore.value = false
                         filteredOlder + current
                     }
                 }
@@ -283,11 +811,20 @@ object ChatRepository {
     }
 
     fun close() {
+        val id = _activeId.value
+        stashThread(id)
         _activeId.value = ""
         _messages.value = emptyList()
         _receipts.value = emptyList()
         _pins.value = emptyList()
         _typing.value = ""
+    }
+
+    /** Closes [conversationId] if it is still the open thread, then quietly refreshes the list. */
+    fun leave(context: Context, conversationId: String) {
+        if (conversationId.isEmpty() || _activeId.value != conversationId) return
+        close()
+        scheduleRefresh(context, 300)
     }
 
     fun typing() {
@@ -299,11 +836,123 @@ object ChatRepository {
         AirdSocket.send(JSONObject().put("type", "chat_typing").put("conversation_id", convId).toString())
     }
 
-    suspend fun send(context: Context, text: String, replyToId: String?) {
+    suspend fun send(context: Context, text: String, replyToId: String?): Boolean {
         val convId = _activeId.value
         val body = text.trim()
-        if (convId.isEmpty() || body.isEmpty()) return
-        deliverText(context, convId, body, replyToId, optimistic = true)
+        if (convId.isEmpty() || body.isEmpty()) return false
+        return deliverText(context, convId, body, replyToId, optimistic = true)
+    }
+
+    suspend fun retryDecrypt(context: Context, message: ChatMessage) {
+        if (!message.e2e || message.decryptOk) return
+        val convId = message.conversationId.ifBlank { _activeId.value }
+        if (convId.isEmpty() || !decryptRetry.tryLock()) return
+        try {
+            val user = Session.username.value.ifBlank { ChatE2E.currentUsername() }
+            if (user.isNotBlank()) ChatE2E.prepare(context, user)
+            ChatE2E.clearKey(convId)
+            AirdSocket.send(JSONObject().put("type", "chat_e2e_need_key").put("conversation_id", convId).toString())
+            if (convId == _activeId.value) refreshOpen(context, convId, mark = false)
+        } finally {
+            decryptRetry.unlock()
+        }
+    }
+
+    suspend fun retry(context: Context, message: ChatMessage): Boolean {
+        if (!message.failed || message.id.isEmpty()) return false
+        return withLocalSend(message.id) {
+            val row = _messages.value.firstOrNull { it.id == message.id }
+            if (row == null || !row.failed) return@withLocalSend false
+            updateMessages { current ->
+                current.map { item ->
+                    if (item.id == message.id) item.copy(pending = true, failed = false) else item
+                }
+            }
+            deliverText(
+                context,
+                row.conversationId,
+                row.body,
+                row.replyToId.ifBlank { null },
+                optimistic = false,
+                existingLocalId = row.id,
+            )
+        }
+    }
+
+    suspend fun respond(context: Context, conversationId: String, action: String): Boolean {
+        val response = AirdHttp.send(
+            context,
+            "/api/chat/conversations/$conversationId/request",
+            "POST",
+            JSONObject().put("action", action),
+        )
+        if (!response.ok) {
+            _error.value = response.json().optString("error", "Could not update the request")
+            return false
+        }
+        if (action == "decline") {
+            close()
+            ChatNotifier.cancel(context, conversationId)
+            refresh(context, quiet = true)
+            return true
+        }
+        refresh(context, quiet = true)
+        open(context, conversationId)
+        return true
+    }
+
+    fun clear() {
+        unwatchNetwork()
+        val user = Session.username.value
+        warmUser = ""
+        synchronized(jobGate) {
+            persistJobs.values.forEach { it.cancel() }
+            persistJobs.clear()
+            refreshJob?.cancel()
+        }
+        threadCache.clear()
+        OutboxStore.reset()
+        DraftStore.clear()
+        com.aird.data.ChatPrefsStore.clear()
+        com.aird.data.StarredStore.clear()
+        _loaded.value = false
+        _typingIn.value = emptyMap()
+        LocalStore.retire(user)
+        appContext?.let { ctx -> scope.launch { ChatThreadStore.deleteUser(ctx, user) } }
+        _conversations.value = emptyList()
+        _messages.value = emptyList()
+        _activeId.value = ""
+        _error.value = ""
+        _typing.value = ""
+        _presence.value = emptyMap()
+        _receipts.value = emptyList()
+        _pins.value = emptyList()
+        _uploading.value = false
+        _loadingMore.value = false
+        _hasMore.value = true
+        _pendingOpen.value = ""
+        appContext?.let { UnreadBadge.apply(it, 0) }
+        appContext = null
+    }
+
+    suspend fun attachTo(context: Context, conversationId: String, uris: List<Uri>, caption: String) {
+        if (conversationId.isEmpty() || uris.isEmpty()) return
+        val files = uris.take(10).mapNotNull { uri -> readUri(context, uri) }
+        if (files.isEmpty()) return
+        uploadFiles(context, conversationId, files, emptyList(), caption.trim(), replyToId = null)
+    }
+
+    suspend fun sharePaths(context: Context, conversationId: String, paths: List<String>): FileOp {
+        val clean = paths.map { it.trim().trim('/') }.filter { it.isNotEmpty() }.distinct()
+        if (conversationId.isEmpty() || clean.isEmpty()) return FileOp(false, "Choose a conversation")
+        if (clean.size > 10) return FileOp(false, "Up to 10 files at a time")
+        val err = uploadFiles(context, conversationId, emptyList(), clean, "", null)
+        return if (err == null) FileOp(true, "") else FileOp(false, err)
+    }
+
+    suspend fun sendTo(context: Context, conversationId: String, text: String) {
+        if (conversationId.isEmpty() || text.isBlank()) return
+        deliverText(context, conversationId, text.trim(), replyToId = null, optimistic = conversationId == _activeId.value)
     }
 
     suspend fun sendFromNotification(context: Context, conversationId: String, text: String) {
@@ -314,25 +963,136 @@ object ChatRepository {
         val sent = deliverText(context, conversationId, body, null, optimistic = conversationId == _activeId.value)
         if (!sent) _error.value = "Reply was not sent"
         else {
-            val title = _conversations.value.firstOrNull { it.id == conversationId }?.name() ?: "Aird Chat"
-            ChatNotifier.show(context, conversationId, title, Session.username.value, body, mine = true)
+            val conv = _conversations.value.firstOrNull { it.id == conversationId }
+            val title = conv?.name() ?: "Aird Chat"
+            ChatNotifier.show(
+                context,
+                conversationId,
+                title,
+                Session.username.value,
+                body,
+                mine = true,
+                group = conv?.kind == "group",
+            )
         }
     }
 
-    suspend fun attach(context: Context, uris: List<Uri>, caption: String, replyToId: String?) {
+    suspend fun attach(
+        context: Context,
+        uris: List<Uri>,
+        caption: String,
+        replyToId: String?,
+        mediaKind: String? = null,
+    ) {
         val convId = _activeId.value
         if (convId.isEmpty() || uris.isEmpty()) return
         val files = uris.take(10).mapNotNull { uri -> readUri(context, uri) }
-        if (files.size < uris.size && uris.size > 10) _error.value = "Up to 10 files"
+        if (uris.size > 10) _error.value = "Up to 10 files"
         if (files.isEmpty()) return
-        uploadFiles(context, convId, files, caption.trim(), replyToId)
+        uploadFiles(context, convId, files, emptyList(), caption.trim(), replyToId, mediaKind)
+    }
+
+    suspend fun attachPaths(context: Context, paths: List<String>, caption: String, replyToId: String?) {
+        val convId = _activeId.value
+        val chosen = paths.map { it.trim().trimStart('/') }.filter { it.isNotEmpty() }.distinct().take(10)
+        if (convId.isEmpty() || chosen.isEmpty()) return
+        uploadFiles(context, convId, emptyList(), chosen, caption.trim(), replyToId)
     }
 
     suspend fun attachBytes(context: Context, name: String, mime: String, bytes: ByteArray, caption: String, replyToId: String?) {
         val convId = _activeId.value
         if (convId.isEmpty() || bytes.isEmpty()) return
-        uploadFiles(context, convId, listOf(NamedFile(safeName(name, mime), mime, bytes)), caption.trim(), replyToId)
+        val type = mime.ifBlank { "application/octet-stream" }.toMediaType()
+        uploadFiles(
+            context,
+            convId,
+            listOf(UploadPart(safeName(name, mime), mime, bytes.toRequestBody(type))),
+            emptyList(),
+            caption.trim(),
+            replyToId,
+        )
     }
+
+    suspend fun saveCopy(context: Context, message: ChatMessage, attachment: ChatAttachment, destDir: String) {
+        val conv = message.conversationId.ifBlank { _activeId.value }
+        val dest = destDir.trim().trim('/')
+        if (conv.isEmpty() || message.id.isEmpty()) {
+            _error.value = "Could not save a copy"
+            return
+        }
+        val response = try {
+            AirdHttp.send(
+                context,
+                "/api/chat/conversations/${pathEncode(conv)}/messages/${pathEncode(message.id)}/save-copy?i=${attachment.index}",
+                "POST",
+                JSONObject().put("dest_dir", dest),
+            )
+        } catch (err: Exception) {
+            _error.value = err.message ?: "Could not save a copy"
+            return
+        }
+        if (!response.ok) {
+            _error.value = response.json().optString("error", "Could not save a copy")
+            return
+        }
+        val body = response.json()
+        if (body.optBoolean("already_owner")) {
+            val owned = body.optString("saved_rel").trim().trim('/')
+            val target = if (dest.isEmpty()) saveName(attachment.name) else "$dest/${saveName(attachment.name)}"
+            if (owned.isNotEmpty() && !owned.startsWith(".") && owned == target) {
+                _error.value = "Saved to $owned"
+                return
+            }
+            copyIntoFolder(context, attachment, dest)
+            return
+        }
+        val saved = body.optString("saved_rel")
+        _error.value = if (saved.isEmpty()) "Saved" else "Saved to $saved"
+    }
+
+    private suspend fun copyIntoFolder(context: Context, attachment: ChatAttachment, dest: String) {
+        if (attachment.url.isBlank()) {
+            _error.value = "Could not save a copy"
+            return
+        }
+        val temp = File.createTempFile("aird-save-", ".bin", context.cacheDir)
+        try {
+            val type = AirdHttp.saveTo(context, attachment.url, temp)
+            if (type.contains("html", true)) {
+                _error.value = "Could not save a copy"
+                return
+            }
+            val name = saveName(attachment.name)
+            val uploaded = AirdHttp.postRaw(
+                context,
+                "/upload",
+                temp,
+                mapOf(
+                    "X-Upload-Dir" to headerEncode(dest),
+                    "X-Upload-Filename" to headerEncode(name),
+                ),
+            )
+            if (!uploaded.ok) {
+                _error.value = uploaded.body.trim().ifEmpty { "Could not save a copy" }.take(200)
+                return
+            }
+            _error.value = "Saved to " + if (dest.isEmpty()) name else "$dest/$name"
+        } catch (err: Exception) {
+            _error.value = err.message ?: "Could not save a copy"
+        } finally {
+            temp.delete()
+        }
+    }
+
+    private fun saveName(raw: String): String {
+        val base = raw.substringAfterLast('/').substringAfterLast('\\').trim()
+        return base.ifEmpty { "file" }.take(255)
+    }
+
+    private fun pathEncode(value: String): String = headerEncode(value)
+
+    private fun headerEncode(value: String): String =
+        URLEncoder.encode(value, "UTF-8").replace("+", "%20")
 
     suspend fun edit(context: Context, message: ChatMessage, text: String) {
         val body = text.trim()
@@ -361,8 +1121,9 @@ object ChatRepository {
     }
 
     suspend fun delete(context: Context, message: ChatMessage) {
-        if (!message.mine) {
-            _error.value = "You can only change your own messages"
+        if (message.id.startsWith("local-")) {
+            OutboxStore.remove(context, message.id)
+            updateMessages { it.filterNot { item -> item.id == message.id } }
             return
         }
         val response = AirdHttp.send(
@@ -407,38 +1168,89 @@ object ChatRepository {
         _pins.value = pinsOf(response.json().optJSONArray("pins"))
     }
 
+    /**
+     * Forward by pointer on the server: files and media are never downloaded or
+     * re-uploaded. Encrypted messages carry a fresh ciphertext per target.
+     */
     suspend fun forward(context: Context, message: ChatMessage, targets: List<String>) {
-        if (targets.isEmpty()) return
+        val ids = targets.distinct()
+        if (ids.isEmpty()) return
+        if (message.pending || message.failed || message.id.startsWith("local-") || message.id.isEmpty()) {
+            _error.value = "Wait until the message is sent"
+            return
+        }
+        val sendTo = ids.toMutableList()
+        val skipped = mutableListOf<String>()
+        val payload = JSONObject()
         if (message.e2e) {
             if (!message.decryptOk || message.body == "Encrypted message") {
                 _error.value = "Unlock the message before forwarding it"
                 return
             }
-            targets.forEach { target ->
-                if (message.attachments.isEmpty()) {
-                    deliverText(context, target, message.body, null, optimistic = target == _activeId.value)
+            val sealed = JSONObject()
+            for (target in ids) {
+                val box = try {
+                    ChatE2E.encrypt(context, target, message.body)
+                } catch (err: Exception) {
+                    if (err is kotlin.coroutines.cancellation.CancellationException) throw err
+                    null
+                }
+                if (box == null) {
+                    skipped += "${conversationLabel(target)}: still locked"
+                    AirdSocket.send(JSONObject().put("type", "chat_e2e_need_key").put("conversation_id", target).toString())
                 } else {
-                    val files = message.attachments.mapNotNull { attachment ->
-                        val bytes = downloadBytes(context, attachment.url) ?: return@mapNotNull null
-                        NamedFile(safeName(attachment.name, kindMime(attachment.mediaKind)), kindMime(attachment.mediaKind), bytes)
-                    }
-                    if (files.isEmpty()) {
-                        _error.value = "Could not forward the file"
-                    } else {
-                        uploadFiles(context, target, files, message.body, null)
-                    }
+                    sealed.put(target, box)
                 }
             }
+            sendTo.removeAll { !sealed.has(it) }
+            payload.put("e2e", sealed)
+        }
+        if (sendTo.isEmpty()) {
+            _error.value = "Not forwarded: " + skipped.joinToString("; ")
             return
         }
-        val response = AirdHttp.send(
-            context,
-            "/api/chat/conversations/${message.conversationId}/messages/${message.id}/forward",
-            "POST",
-            JSONObject().put("conversation_ids", JSONArray(targets)),
-        )
-        if (!response.ok) _error.value = response.json().optString("error", "Could not forward")
+        payload.put("conversation_ids", JSONArray(sendTo))
+        val response = try {
+            AirdHttp.send(
+                context,
+                "/api/chat/conversations/${pathEncode(message.conversationId)}/messages/${pathEncode(message.id)}/forward",
+                "POST",
+                payload,
+            )
+        } catch (err: Exception) {
+            if (err is kotlin.coroutines.cancellation.CancellationException) throw err
+            _error.value = err.message ?: "Could not forward"
+            return
+        }
+        if (!response.ok) {
+            _error.value = response.json().optString("error", "Could not forward")
+            return
+        }
+        val results = response.json().optJSONArray("results")
+        var done = 0
+        if (results != null) {
+            for (i in 0 until results.length()) {
+                val row = results.optJSONObject(i) ?: continue
+                if (row.optBoolean("ok")) {
+                    done += 1
+                } else {
+                    val id = row.optString("conversation_id")
+                    skipped += "${conversationLabel(id)}: ${row.optString("error", "failed")}"
+                }
+            }
+        } else {
+            done = sendTo.size
+        }
+        _error.value = when {
+            skipped.isEmpty() -> if (done == 1) "Forwarded" else "Forwarded to $done chats"
+            done == 0 -> "Not forwarded: " + skipped.joinToString("; ")
+            else -> "Forwarded to $done. Not forwarded: " + skipped.joinToString("; ")
+        }
+        scheduleRefresh(context, delayMs = 300)
     }
+
+    private fun conversationLabel(id: String): String =
+        _conversations.value.firstOrNull { it.id == id }?.name() ?: "this chat"
 
     suspend fun mute(context: Context, conversationId: String, muted: Boolean) {
         val response = AirdHttp.send(
@@ -456,22 +1268,30 @@ object ChatRepository {
         }
     }
 
+    /** Socket frames arrive on the main thread; parse and route them on one background lane. */
     fun onEvent(context: Context, raw: String) {
-        val data = try {
-            JSONObject(raw)
-        } catch (_: Exception) {
-            return
+        events.launch {
+            val data = try {
+                JSONObject(raw)
+            } catch (_: Exception) {
+                return@launch
+            }
+            handleEvent(context, data)
         }
+    }
+
+    private fun handleEvent(context: Context, data: JSONObject) {
         when (data.optString("type")) {
             "chat_message" -> {
                 val message = data.optJSONObject("message") ?: return
                 val convId = message.optString("conversation_id")
                 scope.launch {
                     val item = toMessage(context, message, Session.username.value)
+                    if (!item.mine && _typingIn.value.containsKey(convId)) _typingIn.value = _typingIn.value - convId
                     if (convId == _activeId.value) {
                         updateMessages { current ->
                             val withoutPending = if (item.mine) {
-                                current.filterNot { it.pending && (it.body.trim() == item.body.trim() || it.id.startsWith("local-")) }
+                                current.filterNot { it.pending && it.body.trim() == item.body.trim() }
                             } else current
 
                             val exists = withoutPending.any { it.id == item.id }
@@ -483,19 +1303,58 @@ object ChatRepository {
                         }
                         if (AppForeground.resumed()) markRead(item)
                     }
-                    refresh(context, quiet = true)
+                    touchConversation(
+                        context,
+                        convId,
+                        preview = previewForList(item),
+                        updatedAt = item.createdAt,
+                    )
+                    bumpUnreadIfNeeded(context, convId, item.mine)
+                    val looking = AppForeground.resumed() && convId == _activeId.value
+                    if (!item.mine && !looking) scope.launch { stageNotificationMedia(context, item) }
+                    if (_conversations.value.none { it.id == convId }) refresh(context, quiet = true)
+                    else scheduleRefresh(context)
                 }
             }
             "chat_notify" -> {
+                if (data.optString("kind") == "collab") {
+                    val sender = data.optString("sender", "Aird")
+                    if (sender.equals(Session.username.value, true)) return
+                    val title = data.optString("title", sender)
+                    val preview = data.optString("preview", "Update")
+                    val convId = data.optString("conversation_id").ifBlank {
+                        "collab:" + data.optString("collab_kind") + ":" + data.optString("collab_id")
+                    }
+                    scope.launch { ChatNotifier.show(context, convId, title, sender, preview) }
+                    return
+                }
                 val convId = data.optString("conversation_id")
                 if (convId.isEmpty()) return
                 if (data.optString("sender").equals(Session.username.value, true)) return
                 val looking = AppForeground.resumed() && convId == _activeId.value
                 if (looking) return
                 val sender = data.optString("sender", "Aird")
-                val title = _conversations.value.firstOrNull { it.id == convId }?.name() ?: sender
-                ChatNotifier.show(context, convId, title, sender, data.optString("preview", "New message"))
-                scope.launch { refresh(context, quiet = true) }
+                val conv = _conversations.value.firstOrNull { it.id == convId }
+                val title = conv?.name() ?: sender
+                val group = conv?.kind == "group"
+                val messageId = data.optString("message_id")
+                val sealed = data.optJSONObject("e2e")
+                val files = data.optInt("attachments")
+                scope.launch {
+                    // The server only sees ciphertext. Use the chat key when we have it.
+                    val clear = if (sealed != null) ChatE2E.decrypt(context, convId, sealed) else null
+                    val preview = when {
+                        clear != null && clear.isNotBlank() -> plain(clear)
+                        sealed != null && files > 0 -> if (files == 1) "Shared a file" else "Shared $files files"
+                        else -> data.optString("preview", "New message")
+                    }
+                    ChatNotifier.show(context, convId, title, sender, preview, messageId = messageId, group = group)
+                    if (preview.isNotBlank()) {
+                        touchConversation(context, convId, preview = preview, updatedAt = nowIso())
+                    }
+                    // chat_message already counted this one. The refresh settles the total.
+                    scheduleRefresh(context)
+                }
             }
             "chat_message_edited" -> {
                 val message = data.optJSONObject("message") ?: return
@@ -529,6 +1388,14 @@ object ChatRepository {
             "chat_typing" -> {
                 val convId = data.optString("conversation_id")
                 val username = data.optString("username")
+                if (convId.isNotEmpty() && username.isNotEmpty() && !username.equals(Session.username.value, true)) {
+                    _typingIn.value = _typingIn.value + (convId to username)
+                    typingClears.remove(convId)?.cancel()
+                    typingClears[convId] = scope.launch {
+                        delay(3_000)
+                        _typingIn.value = _typingIn.value - convId
+                    }
+                }
                 if (convId != _activeId.value || username.equals(Session.username.value, true)) return
                 _typing.value = username
                 typingClear?.cancel()
@@ -549,10 +1416,34 @@ object ChatRepository {
                 if (convId.isEmpty() || data.optString("username") == Session.username.value) return
                 scope.launch { ChatE2E.encrypt(context, convId, "") }
             }
+            "collab_update" -> scope.launch { CollabRepository.onRemote(context, data) }
             "chat_e2e_key_ready" -> {
                 val convId = data.optString("conversation_id")
                 if (convId.isNotEmpty() && convId == _activeId.value) {
                     scope.launch { open(context, convId) }
+                }
+            }
+            "chat_request" -> {
+                val convId = data.optString("conversation_id")
+                scope.launch {
+                    refresh(context, quiet = true)
+                    if (convId.isEmpty()) return@launch
+                    val conv = _conversations.value.firstOrNull { it.id == convId }
+                    val looking = convId == _activeId.value
+                    if (looking) {
+                        if (conv == null) close()
+                        else if (conv.request.isEmpty()) open(context, convId)
+                    } else if (conv?.request == "incoming" && !conv.muted) {
+                        val who = data.optString("from").ifBlank { conv.peer.ifEmpty { conv.name() } }
+                        ChatNotifier.show(
+                            context,
+                            convId,
+                            conv.name(),
+                            who,
+                            data.optString("preview").ifBlank { "Wants to chat" },
+                            group = conv.kind == "group",
+                        )
+                    }
                 }
             }
             "error" -> _error.value = data.optString("message")
@@ -570,29 +1461,44 @@ object ChatRepository {
         open(context, id)
     }
 
-    private suspend fun deliverText(context: Context, convId: String, body: String, replyToId: String?, optimistic: Boolean): Boolean {
+    private suspend fun deliverText(
+        context: Context,
+        convId: String,
+        body: String,
+        replyToId: String?,
+        optimistic: Boolean,
+        existingLocalId: String? = null,
+    ): Boolean {
         val sealed = ChatE2E.encrypt(context, convId, body)
         if (sealed == null) {
             _error.value = "This conversation is still locked"
             AirdSocket.send(JSONObject().put("type", "chat_e2e_need_key").put("conversation_id", convId).toString())
+            if (existingLocalId != null) showFailed(existingLocalId)
             return false
         }
         val names = mentionsIn(body, convId)
-        if (optimistic) {
-            val mine = ChatMessage(
-                id = "local-${System.currentTimeMillis()}",
-                conversationId = convId,
-                sender = Session.username.value,
-                body = body,
-                createdAt = nowIso(),
-                mine = true,
-                pending = true,
-                e2e = true,
-                decryptOk = true,
-                replyToId = replyToId.orEmpty(),
-                mentions = names,
-            )
-            updateMessages { it + mine }
+        val localId = if (optimistic) {
+            val id = "local-${System.currentTimeMillis()}"
+            val stamp = nowIso()
+            updateMessages {
+                it + ChatMessage(
+                    id = id,
+                    conversationId = convId,
+                    sender = Session.username.value,
+                    body = body,
+                    createdAt = stamp,
+                    mine = true,
+                    pending = true,
+                    e2e = true,
+                    decryptOk = true,
+                    replyToId = replyToId.orEmpty(),
+                    mentions = names,
+                )
+            }
+            touchConversation(context, convId, preview = previewText(body), updatedAt = stamp)
+            id
+        } else {
+            existingLocalId
         }
         val socket = JSONObject()
             .put("type", "chat_send")
@@ -600,7 +1506,49 @@ object ChatRepository {
             .put("e2e", sealed)
             .put("mentions", JSONArray(names))
         if (!replyToId.isNullOrEmpty()) socket.put("reply_to_id", replyToId)
-        if (AirdSocket.send(socket.toString())) return true
+        if (AirdSocket.send(socket.toString()) && awaitEcho(localId)) {
+            dropOutbox(context, localId)
+            scheduleRefresh(context)
+            pinCollab(context, convId, body)
+            return true
+        }
+        val posted = postText(context, convId, body, replyToId, sealed, names, localId)
+        if (!posted.ok && localId != null) {
+            markFailed(context, localId, convId, body, replyToId, queue = posted.queue)
+        }
+        if (posted.ok) {
+            dropOutbox(context, localId)
+            scheduleRefresh(context)
+            pinCollab(context, convId, body)
+        }
+        return posted.ok
+    }
+
+    private suspend fun pinCollab(context: Context, convId: String, body: String) {
+        try {
+            CollabRepository.pinMentions(context, convId, body)
+        } catch (err: Exception) {
+            if (err is kotlinx.coroutines.CancellationException) throw err
+        }
+    }
+
+    /** Resumes the moment the socket echo replaces the optimistic row. */
+    private suspend fun awaitEcho(localId: String?): Boolean {
+        if (localId == null) return true
+        return withTimeoutOrNull(1_500) {
+            _messages.first { rows -> rows.none { it.id == localId && it.pending } }
+        } != null
+    }
+
+    private suspend fun postText(
+        context: Context,
+        convId: String,
+        body: String,
+        replyToId: String?,
+        sealed: JSONObject,
+        names: List<String>,
+        localId: String?,
+    ): TextPost {
         val http = JSONObject()
             .put("type", "text")
             .put("e2e", sealed)
@@ -609,51 +1557,213 @@ object ChatRepository {
         val response = try {
             AirdHttp.send(context, "/api/chat/conversations/$convId/messages", "POST", http)
         } catch (err: Exception) {
+            if (err is kotlin.coroutines.cancellation.CancellationException) throw err
             _error.value = err.message ?: "Not connected"
-            return false
+            return TextPost(ok = false, queue = true)
         }
         if (!response.ok) {
             _error.value = response.json().optString("error", "Not connected")
-            return false
+            val queue = response.code == 408 || response.code == 429 || response.code >= 500
+            return TextPost(ok = false, queue = queue)
         }
         val saved = response.json().optJSONObject("message")
-        if (saved != null && convId == _activeId.value) {
-            val item = toMessage(context, saved, Session.username.value)
+        val item = saved?.let { toMessage(context, it, Session.username.value) }
+        if (item != null && convId == _activeId.value) {
             updateMessages { current ->
-                current.filterNot { it.pending && it.body == body && it.mine } + item
+                val already = current.any { it.id == item.id }
+                val echoed = localId != null &&
+                    current.none { it.id == localId && it.pending } &&
+                    current.any { !it.pending && it.mine && it.body.trim() == body.trim() }
+                val without = if (localId == null) current else current.filterNot { it.id == localId }
+                if (already || echoed) without else without + item
             }
+            touchConversation(context, convId, preview = previewForList(item), updatedAt = item.createdAt)
+        } else if (localId != null) {
+            updateMessages { current -> current.filterNot { it.id == localId } }
+            touchConversation(context, convId, preview = previewText(body), updatedAt = nowIso())
         }
-        return true
+        return TextPost(ok = true, queue = false)
     }
 
-    private suspend fun uploadFiles(context: Context, convId: String, files: List<NamedFile>, caption: String, replyToId: String?) {
+    private fun showFailed(localId: String) {
+        updateMessages { current ->
+            current.map { item ->
+                if (item.id == localId) item.copy(pending = false, failed = true) else item
+            }
+        }
+    }
+
+    private fun markFailed(
+        context: Context,
+        localId: String,
+        convId: String,
+        body: String,
+        replyToId: String?,
+        queue: Boolean,
+    ) {
+        showFailed(localId)
+        if (queue) {
+            OutboxStore.upsert(
+                context,
+                OutboxStore.Item(localId, convId, body, replyToId.orEmpty()),
+            )
+        } else {
+            OutboxStore.remove(context, localId)
+        }
+    }
+
+    private fun dropOutbox(context: Context, localId: String?) {
+        if (localId.isNullOrEmpty()) return
+        OutboxStore.remove(context, localId)
+    }
+
+    private suspend fun flushOutbox(context: Context) {
+        if (!flushLock.tryLock()) return
+        try {
+            val app = context.applicationContext
+            val items = OutboxStore.load(app)
+            for (item in items) {
+                withLocalSend(item.localId) {
+                    if (!OutboxStore.contains(app, item.localId)) return@withLocalSend
+                    stageSending(item)
+                    deliverText(
+                        app,
+                        item.conversationId,
+                        item.body,
+                        item.replyToId.ifBlank { null },
+                        optimistic = false,
+                        existingLocalId = item.localId,
+                    )
+                }
+            }
+        } finally {
+            flushLock.unlock()
+        }
+    }
+
+    private suspend fun <T> withLocalSend(localId: String, block: suspend () -> T): T {
+        val mutex = sendLocks.getOrPut(localId) { Mutex() }
+        return mutex.withLock { block() }
+    }
+
+    private fun stageSending(item: OutboxStore.Item) {
+        if (_activeId.value != item.conversationId) return
+        updateMessages { current ->
+            val existing = current.any { it.id == item.localId }
+            val next = current.map { row ->
+                if (row.id == item.localId) {
+                    row.copy(pending = true, failed = false, body = item.body, replyToId = item.replyToId)
+                } else {
+                    row
+                }
+            }
+            if (existing) next else next + outboxMessage(item, pending = true)
+        }
+    }
+
+    private fun outboxTail(context: Context, conversationId: String, items: List<ChatMessage>): List<ChatMessage> {
+        val ids = items.map { it.id }.toSet()
+        return OutboxStore.load(context)
+            .filter { it.conversationId == conversationId && it.localId !in ids }
+            .map { outboxMessage(it, pending = false) }
+    }
+
+    private fun outboxMessage(item: OutboxStore.Item, pending: Boolean): ChatMessage = ChatMessage(
+        id = item.localId,
+        conversationId = item.conversationId,
+        sender = Session.username.value,
+        body = item.body,
+        createdAt = nowIso(),
+        mine = true,
+        pending = pending,
+        failed = !pending,
+        e2e = true,
+        decryptOk = true,
+        replyToId = item.replyToId,
+    )
+
+    private fun watchNetwork(context: Context) {
+        val app = context.applicationContext
+        synchronized(networkGate) {
+            if (networkRegistered) return
+            val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                .build()
+            try {
+                cm.registerNetworkCallback(request, networkCallback)
+                networkRegistered = true
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun unwatchNetwork() {
+        val app = appContext ?: return
+        synchronized(networkGate) {
+            if (!networkRegistered) return
+            val cm = app.getSystemService(ConnectivityManager::class.java) ?: return
+            try {
+                cm.unregisterNetworkCallback(networkCallback)
+            } catch (_: Exception) {
+            }
+            networkRegistered = false
+        }
+    }
+
+    private data class TextPost(val ok: Boolean, val queue: Boolean)
+
+    private suspend fun uploadFiles(
+        context: Context,
+        convId: String,
+        files: List<UploadPart>,
+        paths: List<String>,
+        caption: String,
+        replyToId: String?,
+        mediaKind: String? = null,
+    ): String? {
         _uploading.value = true
         try {
             val sealed = ChatE2E.encrypt(context, convId, caption)
-            if (sealed == null) {
+            val pointerOnly = files.isEmpty() && paths.isNotEmpty() && caption.isBlank()
+            if (sealed == null && !pointerOnly) {
                 _error.value = "This conversation is still locked"
-                return
+                return _error.value
             }
             val names = mentionsIn(caption, convId)
             val multipart = MultipartBody.Builder().setType(MultipartBody.FORM)
             files.forEach { file ->
-                val type = file.mime.ifBlank { "application/octet-stream" }.toMediaType()
-                multipart.addFormDataPart("file", file.name, file.bytes.toRequestBody(type))
+                multipart.addFormDataPart("file", file.name, file.body)
             }
-            multipart.addFormDataPart("e2e", sealed.toString())
+            paths.forEach { path -> multipart.addFormDataPart("source_path", path) }
+            if (sealed != null) multipart.addFormDataPart("e2e", sealed.toString())
             multipart.addFormDataPart("mentions", JSONArray(names).toString())
+            val kind = mediaKind?.trim()?.lowercase().orEmpty()
+            if (kind == "voice" || files.any { it.name.startsWith("voice_", true) }) {
+                multipart.addFormDataPart("media_kind", "voice")
+            }
             if (!replyToId.isNullOrEmpty()) multipart.addFormDataPart("reply_to_id", replyToId)
-            val response = AirdHttp.upload(context, "/api/chat/conversations/$convId/attach", multipart.build())
+            val response = try {
+                AirdHttp.upload(context, "/api/chat/conversations/$convId/attach", multipart.build())
+            } catch (err: Exception) {
+                _error.value = err.message ?: "Could not send the file"
+                return _error.value
+            }
             if (!response.ok) {
                 _error.value = response.json().optString("error", "Could not send the file")
-                return
+                return _error.value
             }
             val saved = response.json().optJSONObject("message")
-            if (saved != null && convId == _activeId.value) {
+            if (saved != null) {
                 val item = toMessage(context, saved, Session.username.value)
-                updateMessages { current -> if (current.any { it.id == item.id }) current else current + item }
+                if (convId == _activeId.value) {
+                    updateMessages { current -> if (current.any { it.id == item.id }) current else current + item }
+                }
+                touchConversation(context, convId, preview = previewForList(item), updatedAt = item.createdAt)
             }
-            refresh(context, quiet = true)
+            scheduleRefresh(context)
+            return null
         } finally {
             _uploading.value = false
         }
@@ -663,21 +1773,123 @@ object ChatRepository {
         val convId = _activeId.value
         if (message == null || convId.isEmpty() || message.pending || message.id.startsWith("local-")) return
         val decrypted = !message.e2e || message.decryptOk
-        AirdSocket.send(
+        val ctx = appContext ?: return
+        scope.launch { sendRead(ctx, convId, message.id, decrypted) }
+    }
+
+    /** Socket first. Plain HTTP when the socket is down, so a read is never lost. */
+    suspend fun sendRead(context: Context, convId: String, messageId: String, decrypted: Boolean) {
+        val sent = AirdSocket.send(
             JSONObject()
                 .put("type", "chat_read")
                 .put("conversation_id", convId)
-                .put("message_id", message.id)
+                .put("message_id", messageId)
                 .put("decrypted", decrypted)
                 .toString(),
         )
+        if (!sent) {
+            try {
+                AirdHttp.send(
+                    context,
+                    "/api/chat/conversations/${pathEncode(convId)}/read",
+                    "POST",
+                    JSONObject().put("message_id", messageId).put("decrypted", decrypted),
+                )
+            } catch (err: Exception) {
+                if (err is kotlin.coroutines.cancellation.CancellationException) throw err
+                return
+            }
+        }
+        touchConversation(context, convId, unread = 0)
+    }
+
+    private fun rememberApp(context: Context) {
+        appContext = context.applicationContext
+    }
+
+    private fun previewForList(message: ChatMessage): String = message.previewLabel()
+
+    fun totalUnread(): Int = _conversations.value.sumOf { it.unread }
+
+    private fun publishUnreadBadge() {
+        val ctx = appContext ?: return
+        UnreadBadge.apply(ctx, totalUnread())
+    }
+
+    private fun sortConversations(items: List<Conversation>): List<Conversation> =
+        items.sortedByDescending { it.updatedAt }
+
+    private fun touchConversation(
+        context: Context,
+        id: String,
+        preview: String? = null,
+        updatedAt: String? = null,
+        unread: Int? = null,
+        unreadDelta: Int? = null,
+    ) {
+        rememberApp(context)
+        val current = _conversations.value
+        val index = current.indexOfFirst { it.id == id }
+        if (index < 0) return
+        val item = current[index]
+        val nextUnread = when {
+            unread != null -> unread.coerceAtLeast(0)
+            unreadDelta != null -> (item.unread + unreadDelta).coerceAtLeast(0)
+            else -> item.unread
+        }
+        val updated = item.copy(
+            preview = preview?.takeIf { it.isNotBlank() } ?: item.preview,
+            updatedAt = updatedAt?.takeIf { it.isNotBlank() } ?: item.updatedAt,
+            unread = nextUnread,
+        )
+        val list = current.toMutableList()
+        list[index] = updated
+        _conversations.value = sortConversations(list)
+        publishUnreadBadge()
+    }
+
+    private fun bumpUnreadIfNeeded(context: Context, convId: String, mine: Boolean) {
+        if (mine || convId == _activeId.value) return
+        touchConversation(context, convId, unreadDelta = 1)
+    }
+
+    private suspend fun lastE2ePreview(context: Context, convId: String, item: JSONObject): String? {
+        val raw = item.opt("last_e2e")
+        val payload = when (raw) {
+            is JSONObject -> raw
+            is String -> if (raw.isNotBlank()) {
+                try {
+                    JSONObject(raw)
+                } catch (_: Exception) {
+                    null
+                }
+            } else {
+                null
+            }
+            else -> null
+        }
+        return if (payload != null) ChatE2E.decrypt(context, convId, payload) else null
     }
 
     private suspend fun toConversation(context: Context, item: JSONObject): Conversation {
         val id = item.optString("id")
-        var preview = plain(item.optString("last_preview"))
-        val sealed = item.optJSONObject("last_e2e")
-        if (sealed != null) preview = ChatE2E.decrypt(context, id, sealed) ?: "Encrypted message"
+        val request = item.optString("request")
+        var preview = when (request) {
+            "incoming" -> "Chat request"
+            "outgoing" -> "Waiting for acceptance"
+            else -> plain(item.optString("last_preview"))
+        }
+        if (request.isEmpty()) {
+            val decrypted = lastE2ePreview(context, id, item)
+            if (decrypted != null) {
+                preview = decrypted
+            } else if (preview.equals("Encrypted message", true)) {
+                val lastType = item.optString("last_type")
+                if (lastType.isNotEmpty() && lastType != "text") {
+                    preview = "Shared a file"
+                }
+            }
+        }
         val members = buildList {
             val array = item.optJSONArray("members") ?: JSONArray()
             for (i in 0 until array.length()) {
@@ -698,34 +1910,62 @@ object ChatRepository {
             muted = item.optBoolean("muted"),
             members = members,
             online = item.optBoolean("online"),
+            request = request,
         )
     }
 
+    private fun jsonObject(value: Any?): JSONObject? = when (value) {
+        is JSONObject -> value
+        is String -> if (value.isBlank()) null else try {
+            JSONObject(value)
+        } catch (_: Exception) {
+            null
+        }
+        else -> null
+    }
+
     private suspend fun toMessage(context: Context, item: JSONObject, me: String): ChatMessage {
-        val meta = item.optJSONObject("metadata")
-        val sealed = meta?.optJSONObject("e2e")
+        val meta = jsonObject(item.opt("metadata"))
+        val sealed = jsonObject(meta?.opt("e2e"))
         val e2e = sealed != null || item.optBoolean("e2e")
         val decrypted = if (sealed != null) ChatE2E.decrypt(context, item.optString("conversation_id"), sealed) else null
         val body = when {
-            sealed != null -> decrypted ?: "Encrypted message"
+            decrypted != null -> decrypted
+            e2e -> "Encrypted message"
             else -> plain(item.optString("body"))
         }
+        val card = meta?.optJSONObject("card")
+        val snap = card?.optJSONObject("snapshot")
+        val cardKind = card?.optString("kind").orEmpty().lowercase()
+        val cardId = card?.optString("id").orEmpty()
+        val cardTitle = card?.optString("title").orEmpty().ifBlank {
+            snap?.optString("title").orEmpty().ifBlank { snap?.optString("question").orEmpty() }
+        }
         val sender = item.optString("sender_username")
+            .ifEmpty { item.optString("sender") }
+            .ifEmpty { item.optString("username") }
+            .ifEmpty { item.optString("from") }
+        val meName = me.ifEmpty { Session.username.value }
+        val isMine = item.optBoolean("mine") || (sender.isNotEmpty() && meName.isNotEmpty() && sender.equals(meName, true))
         return ChatMessage(
             id = item.optString("id"),
             conversationId = item.optString("conversation_id"),
             sender = sender,
             body = body,
             createdAt = item.optString("created_at"),
-            mine = sender.equals(me, true),
+            mine = isMine,
             e2e = e2e,
-            decryptOk = sealed == null || decrypted != null,
+            decryptOk = !e2e || decrypted != null,
             replyToId = cleanReplyId(item.optString("reply_to_id")),
             mentions = strings(item.optJSONArray("mentions") ?: meta?.optJSONArray("mentions")),
             attachments = attachmentsOf(item),
             reactions = reactionsOf(item.optJSONArray("reactions")),
             forwarded = meta?.optJSONObject("forwarded_from") != null || item.optJSONObject("forwarded_from") != null,
             edited = messageWasEdited(item),
+            msgType = item.optString("msg_type").ifBlank { if (cardId.isNotBlank()) "card" else "text" },
+            cardKind = cardKind,
+            cardId = cardId,
+            cardTitle = cardTitle,
         )
     }
 
@@ -767,6 +2007,8 @@ object ChatRepository {
             url = url,
             mediaKind = entry.optString("media_kind").ifEmpty { "file" },
             index = index,
+            shareUrl = entry.optString("share_url"),
+            ownerRel = entry.optString("owner_rel"),
         )
     }
 
@@ -838,6 +2080,22 @@ object ChatRepository {
         synchronized(gate) {
             _messages.value = block(_messages.value)
         }
+        schedulePersist()
+    }
+
+    private fun insertByTime(current: List<ChatMessage>, extra: List<ChatMessage>): List<ChatMessage> {
+        if (extra.isEmpty()) return current
+        val next = current.toMutableList()
+        for (row in extra) {
+            if (next.any { it.id == row.id }) continue
+            val at = next.indexOfFirst { !it.pending && it.createdAt > row.createdAt }
+            if (at >= 0) next.add(at, row)
+            else {
+                val pendingAt = next.indexOfFirst { it.pending }
+                if (pendingAt < 0) next.add(row) else next.add(pendingAt, row)
+            }
+        }
+        return next
     }
 
     private fun strings(array: JSONArray?): List<String> {
@@ -850,26 +2108,46 @@ object ChatRepository {
         }
     }
 
-    private suspend fun readUri(context: Context, uri: Uri): NamedFile? = withContext(Dispatchers.IO) {
-        val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-        val name = queryName(context, uri).ifBlank { "file" }
-        val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@withContext null
-        if (bytes.size > 50 * 1024 * 1024) {
-            _error.value = "File is too large"
-            return@withContext null
+    private fun readUri(context: Context, uri: Uri): UploadPart? {
+        val scheme = uri.scheme
+        val isFile = scheme.equals("file", true)
+        val file = if (isFile) uri.path?.let { File(it) } else null
+        val mime = if (isFile && file != null) {
+            when (file.extension.lowercase()) {
+                "m4a", "mp4" -> "audio/mp4"
+                "aac" -> "audio/aac"
+                "mp3" -> "audio/mpeg"
+                "ogg" -> "audio/ogg"
+                "wav" -> "audio/wav"
+                "gif" -> "image/gif"
+                "jpg", "jpeg" -> "image/jpeg"
+                "png" -> "image/png"
+                else -> context.contentResolver.getType(uri) ?: "application/octet-stream"
+            }
+        } else {
+            context.contentResolver.getType(uri) ?: "application/octet-stream"
         }
-        NamedFile(safeName(name, mime), mime, bytes)
-    }
-
-    private suspend fun downloadBytes(context: Context, path: String): ByteArray? = try {
-        withContext(Dispatchers.IO) {
-            val request = okhttp3.Request.Builder().url(AirdHttp.absolute(context, path)).build()
-            AirdHttp.client.newCall(request).execute().use { response ->
-                if (!response.isSuccessful) null else response.body.bytes()
+        val name = if (isFile && file != null) file.name else queryName(context, uri).ifBlank { "file" }
+        val length = if (isFile && file != null) file.length() else querySize(context, uri)
+        val body = object : RequestBody() {
+            override fun contentType() = mime.toMediaType()
+            override fun contentLength(): Long = length
+            override fun writeTo(sink: BufferedSink) {
+                val input = if (isFile && file != null) file.inputStream() else (context.contentResolver.openInputStream(uri) ?: error("Could not read the file"))
+                input.use { sink.writeAll(it.source()) }
             }
         }
-    } catch (_: Exception) {
-        null
+        return UploadPart(safeName(name, mime), mime, body)
+    }
+
+    private fun querySize(context: Context, uri: Uri): Long {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                val index = cursor.getColumnIndex(OpenableColumns.SIZE)
+                if (index >= 0 && !cursor.isNull(index)) return cursor.getLong(index)
+            }
+        }
+        return -1L
     }
 
     private fun queryName(context: Context, uri: Uri): String {
@@ -887,12 +2165,6 @@ object ChatRepository {
         val cleaned = base.filter { it.isLetterOrDigit() || it in "._- " }.take(80).trim().ifBlank { "file" }
         val gif = mime.equals("image/gif", true) || cleaned.endsWith(".gif", true)
         return if (gif && !cleaned.endsWith(".gif", true)) "$cleaned.gif" else cleaned
-    }
-
-    private fun kindMime(kind: String): String = when (kind) {
-        "gif" -> "image/gif"
-        "image" -> "image/jpeg"
-        else -> "application/octet-stream"
     }
 
     private fun plain(raw: String): String {
@@ -919,5 +2191,5 @@ object ChatRepository {
         }
     }
 
-    private data class NamedFile(val name: String, val mime: String, val bytes: ByteArray)
+    private data class UploadPart(val name: String, val mime: String, val body: RequestBody)
 }

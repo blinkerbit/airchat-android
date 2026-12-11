@@ -5,6 +5,7 @@ import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.aird.chat.data.ChatRepository
+import com.aird.chat.model.ChatAttachment
 import com.aird.chat.model.ChatMessage
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
@@ -18,7 +19,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     val presence = ChatRepository.presence
     val receipts = ChatRepository.receipts
     val pins = ChatRepository.pins
-    val searchResults = ChatRepository.searchResults
     val uploading = ChatRepository.uploading
     val loadingMore = ChatRepository.loadingMore
     val hasMore = ChatRepository.hasMore
@@ -39,12 +39,44 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun send(text: String, replyToId: String?) {
-        viewModelScope.launch { ChatRepository.send(getApplication(), text, replyToId) }
+    fun send(text: String, replyToId: String?, onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch { onResult(ChatRepository.send(getApplication(), text, replyToId)) }
     }
 
-    fun attach(uris: List<Uri>, caption: String, replyToId: String?) {
-        viewModelScope.launch { ChatRepository.attach(getApplication(), uris, caption, replyToId) }
+    fun retry(message: ChatMessage) {
+        viewModelScope.launch { ChatRepository.retry(getApplication(), message) }
+    }
+
+    fun respond(action: String) {
+        val id = ChatRepository.activeId.value
+        if (id.isEmpty()) return
+        viewModelScope.launch { ChatRepository.respond(getApplication(), id, action) }
+    }
+
+    fun attach(uris: List<Uri>, caption: String, replyToId: String?, mediaKind: String? = null) {
+        viewModelScope.launch { ChatRepository.attach(getApplication(), uris, caption, replyToId, mediaKind) }
+    }
+
+    fun attachTo(conversationId: String, uris: List<Uri>, caption: String) {
+        viewModelScope.launch { ChatRepository.attachTo(getApplication(), conversationId, uris, caption) }
+    }
+
+    fun sendTo(conversationId: String, text: String) {
+        viewModelScope.launch { ChatRepository.sendTo(getApplication(), conversationId, text) }
+    }
+
+    fun attachPaths(paths: List<String>, caption: String, replyToId: String?) {
+        viewModelScope.launch { ChatRepository.attachPaths(getApplication(), paths, caption, replyToId) }
+    }
+
+    fun saveCopy(message: ChatMessage, attachment: ChatAttachment, destDir: String) {
+        viewModelScope.launch { ChatRepository.saveCopy(getApplication(), message, attachment, destDir) }
+    }
+
+    fun saveCopies(message: ChatMessage, attachments: List<ChatAttachment>, destDir: String) {
+        viewModelScope.launch {
+            attachments.forEach { ChatRepository.saveCopy(getApplication(), message, it, destDir) }
+        }
     }
 
     fun attachBytes(name: String, mime: String, bytes: ByteArray, caption: String, replyToId: String?) {
@@ -71,14 +103,18 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { ChatRepository.forward(getApplication(), message, targets) }
     }
 
+    fun forwardAll(messages: List<ChatMessage>, targets: List<String>) {
+        viewModelScope.launch {
+            for (message in messages) {
+                ChatRepository.forward(getApplication(), message, targets)
+            }
+        }
+    }
+
     fun mute(muted: Boolean) {
         val id = ChatRepository.activeId.value
         if (id.isEmpty()) return
         viewModelScope.launch { ChatRepository.mute(getApplication(), id, muted) }
-    }
-
-    fun search(query: String) {
-        viewModelScope.launch { ChatRepository.search(getApplication(), query) }
     }
 
     fun lookup(query: String) {
@@ -93,7 +129,39 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { ChatRepository.createGroup(getApplication(), title, members) }
     }
 
+    fun addMember(username: String, onResult: (Boolean) -> Unit = {}) {
+        val id = ChatRepository.activeId.value
+        if (id.isEmpty()) {
+            onResult(false)
+            return
+        }
+        viewModelScope.launch {
+            val ok = ChatRepository.addMember(getApplication(), id, username)
+            onResult(ok)
+        }
+    }
+
+    fun deleteConversation(conversationId: String, onResult: (Boolean) -> Unit = {}) {
+        viewModelScope.launch {
+            val ok = ChatRepository.deleteConversation(getApplication(), conversationId)
+            onResult(ok)
+        }
+    }
+
+    fun clearLocalChat(conversationId: String) {
+        ChatRepository.clearLocalChat(conversationId)
+    }
+
+    fun leaveGroup() {
+        val id = ChatRepository.activeId.value
+        if (id.isEmpty()) return
+        viewModelScope.launch { ChatRepository.leaveGroup(getApplication(), id) }
+    }
+
     fun typing() = ChatRepository.typing()
 
-    fun back() = ChatRepository.close()
+    fun back() {
+        ChatRepository.close()
+        viewModelScope.launch { ChatRepository.refresh(getApplication(), quiet = true) }
+    }
 }

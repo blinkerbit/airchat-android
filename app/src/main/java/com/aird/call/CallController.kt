@@ -1,33 +1,49 @@
 package com.aird.call
 
+import android.Manifest
+import android.app.ActivityOptions
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import androidx.core.app.NotificationCompat
-import androidx.core.app.Person
+import androidx.core.content.ContextCompat
 import com.aird.AirdConnectionService
 import com.aird.AppForeground
-import com.aird.IncomingCallReceiver
+import com.aird.InternalLaunch
 import com.aird.MainActivity
+import com.aird.R
 import com.aird.session.AirdHttp
 import com.aird.session.AirdSocket
 import com.aird.session.Session
 import io.livekit.android.LiveKit
+import io.livekit.android.RoomOptions
+import io.livekit.android.events.DisconnectReason
 import io.livekit.android.events.RoomEvent
 import io.livekit.android.events.collect
 import io.livekit.android.room.Room
 import android.telecom.DisconnectCause
+import io.livekit.android.room.participant.BackupVideoCodec
+import io.livekit.android.room.participant.VideoTrackPublishDefaults
 import io.livekit.android.room.participant.VideoTrackPublishOptions
 import io.livekit.android.room.track.CameraPosition
 import io.livekit.android.room.track.LocalVideoTrack
+import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.Track
+import io.livekit.android.room.track.VideoCaptureParameter
+import io.livekit.android.room.track.VideoCodec
+import io.livekit.android.room.track.VideoEncoding
 import io.livekit.android.room.track.VideoTrack
+import livekit.org.webrtc.RtpParameters
+import io.livekit.android.util.flow
 import livekit.org.webrtc.Camera2Enumerator
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -56,6 +72,9 @@ data class CallSnapshot(
     val cameraId: String = "",
     val playbackId: String = "",
     val microphoneId: String = "",
+    val output: String = "",
+    val routeHint: String = "",
+    val meet: Boolean = false,
 )
 
 data class Drag(val x: Float = 0f, val y: Float = 0f)
@@ -80,12 +99,33 @@ object CallController {
     val bubble: StateFlow<Drag> = _bubble
     private val _pipClose = MutableStateFlow(0)
     val pipClose: StateFlow<Int> = _pipClose
+    private val _backgroundOnly = MutableStateFlow(false)
+    val backgroundOnly: StateFlow<Boolean> = _backgroundOnly
 
-    private val silenced = mutableSetOf<String>()
+    private const val RING_WINDOW_MS = 47_000L
+    // The server calls it missed at 47s. This only covers a lost server event.
+    private const val OUTGOING_WINDOW_MS = 52_000L
+    private val _micNeeded = MutableStateFlow(false)
+    /** True while an answer waits for the microphone permission prompt. */
+    val micNeeded: StateFlow<Boolean> = _micNeeded
+    private var answerWithCamera = false
+    @Volatile private var app: Context? = null
+    private val silenced = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
     private var room: Room? = null
     private var events: Job? = null
+    private var localWatch: Job? = null
+    private var remoteDrop: Job? = null
     private var ringer: Ringtone? = null
     private var generation = 0
+    private var mediaUrl = ""
+    private var mediaToken = ""
+    private var mediaVideo = false
+    private var mediaCamera = false
+    private var mediaTries = 0
+    private var mediaRecovering = false
+    private const val REMOTE_GRACE_MS = 5_000L
+    private const val MEDIA_TRIES = 3
+    private var routeHintGeneration = 0
     private var shareTrack: LocalVideoTrack? = null
 
     fun room(): Room? = room
@@ -110,7 +150,20 @@ object CallController {
         _bubble.value = Drag(x, y)
     }
 
+    fun hasMicrophone(context: Context): Boolean =
+        ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
+    /** Result of the permission prompt. Without a microphone we still join, muted. */
+    fun microphoneAnswered(context: Context, granted: Boolean) {
+        if (!_micNeeded.value) return
+        _micNeeded.value = false
+        val camera = answerWithCamera
+        answerWithCamera = false
+        accept(context, camera, micChecked = true)
+    }
+
     fun onEvent(context: Context, raw: String) {
+        app = context.applicationContext
         val data = try {
             JSONObject(raw)
         } catch (_: Exception) {
@@ -125,7 +178,11 @@ object CallController {
                 if (callId.isNotEmpty() && callId in silenced) return
                 val current = _snapshot.value
                 if (current.phase != CallPhase.Idle) {
-                    if (current.conversationId != conv) shade(context, "Missed call", data.optString("from", "Aird"), conv)
+                    if (current.conversationId == conv) return
+                    // Already on a call. Tell the other caller now instead of leaving them ringing.
+                    if (conv.isNotEmpty()) signal("call_decline", conv, callId)
+                    silence(callId)
+                    shade(context, missedTitle(data.optString("mode")), data.optString("from", "Aird"), conv)
                     return
                 }
                 val mode = if (data.optString("mode") == "video") "video" else "audio"
@@ -136,22 +193,34 @@ object CallController {
                     callId,
                     peerName,
                     mode,
-                    "Incoming",
+                    if (mode == "video") "Incoming video call" else "Incoming voice call",
                 )
                 ring(context)
-                showNotification(context)
-                AirdTelecom.reportIncoming(context, peerName, mode == "video")
+                val inApp = AppForeground.resumed()
+                if (!inApp) launchIncomingCallActivity(context)
                 try {
-                    val callIntent = Intent(context, MainActivity::class.java).apply {
-                        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
-                        putExtra("action", "incoming_call")
-                        putExtra("conversation_id", conv)
-                        putExtra("call_id", callId)
-                        putExtra("call_mode", mode)
-                        putExtra("call_from", peerName)
-                    }
-                    context.startActivity(callIntent)
-                } catch (_: Exception) {}
+                    AirdTelecom.reportIncoming(context, peerName, mode == "video")
+                } catch (_: Exception) {
+                }
+                try {
+                    AirdConnectionService.showRinging(
+                        context,
+                        conversationId = conv,
+                        callId = callId,
+                        peer = peerName,
+                        mode = mode,
+                        alert = !inApp,
+                    )
+                } catch (_: Exception) {
+                }
+                watchInvite(context, conv, callId)
+            }
+            "call_mode" -> {
+                if (data.optString("from").equals(Session.username.value, true)) return
+                val current = _snapshot.value
+                if (!same(current, conv)) return
+                if (callId.isNotEmpty() && current.callId.isNotEmpty() && callId != current.callId) return
+                applyMode(context, video = data.optString("mode") == "video", enableCamera = false, notifyPeer = false)
             }
             "call_accept" -> {
                 val current = _snapshot.value
@@ -159,21 +228,46 @@ object CallController {
             }
             "call_decline" -> {
                 val current = _snapshot.value
+                silence(callId)
                 if (!same(current, conv)) return
-                val outgoing = current.phase == CallPhase.Outgoing
-                finish(
-                    context,
-                    if (outgoing) "Call declined" else "Call ended",
-                    signal = false,
-                    shade = if (outgoing) "Call declined" else null,
-                    telecomCause = DisconnectCause.REJECTED,
-                )
+                when (current.phase) {
+                    CallPhase.Outgoing -> finish(context, "Call declined", signal = false, shade = "Call declined", telecomCause = DisconnectCause.REJECTED)
+                    CallPhase.Incoming -> finish(context, "", signal = false, shade = null, telecomCause = DisconnectCause.REJECTED)
+                    else -> finish(context, "Call ended", signal = false, shade = null, telecomCause = DisconnectCause.REJECTED)
+                }
+            }
+            "call_missed" -> {
+                silence(callId)
+                val current = _snapshot.value
+                if (same(current, conv)) {
+                    if (callId.isNotEmpty() && current.callId.isNotEmpty() && callId != current.callId) return
+                    when (current.phase) {
+                        CallPhase.Outgoing -> finish(context, "No answer", signal = false, shade = null, telecomCause = DisconnectCause.MISSED)
+                        CallPhase.Incoming -> finish(context, "", signal = false, shade = missedTitle(current.mode), telecomCause = DisconnectCause.MISSED)
+                        else -> Unit
+                    }
+                    return
+                }
+                if (current.phase == CallPhase.Idle && conv.isNotEmpty() && !seenMissed(context, callId)) {
+                    markMissed(context, callId)
+                    shade(context, missedTitle(data.optString("mode")), data.optString("from", "Aird"), conv)
+                }
+            }
+            "call_answered" -> {
+                // Another device of ours picked up. This one stops ringing quietly.
+                silence(callId)
+                val current = _snapshot.value
+                if (current.phase != CallPhase.Incoming || !same(current, conv)) return
+                if (callId.isNotEmpty() && current.callId.isNotEmpty() && callId != current.callId) return
+                finish(context, "", signal = false, shade = null, telecomCause = DisconnectCause.ANSWERED_ELSEWHERE)
             }
             "call_end", "call_ended" -> {
                 val current = _snapshot.value
+                // Remember it so a late or replayed invite for this call never rings.
+                silence(callId)
                 if (!same(current, conv)) return
                 when (current.phase) {
-                    CallPhase.Incoming -> finish(context, "Call ended", signal = false, shade = "Missed call", telecomCause = DisconnectCause.MISSED)
+                    CallPhase.Incoming -> finish(context, "", signal = false, shade = missedTitle(current.mode), telecomCause = DisconnectCause.MISSED)
                     CallPhase.Idle -> Unit
                     else -> finish(context, "Call ended", signal = false, shade = null, telecomCause = DisconnectCause.REMOTE)
                 }
@@ -181,30 +275,148 @@ object CallController {
         }
     }
 
-    fun restoreIncoming(conversationId: String, callId: String, mode: String, from: String) {
+    private fun dropIfDead(context: Context, conv: String, callId: String): Boolean {
         val current = _snapshot.value
-        if (current.phase != CallPhase.Idle && current.conversationId == conversationId) return
+        if (current.phase != CallPhase.Incoming || current.callId != callId) return true
+        silence(callId)
+        finish(context, "", signal = false, shade = missedTitle(current.mode), telecomCause = DisconnectCause.MISSED)
+        return true
+    }
+
+    /**
+     * Confirm the call is still live on the server, then stop ringing if the
+     * caller gave up before this invite reached us. Also stop after the ring
+     * window so a lost end event can never leave a call ringing.
+     */
+    private fun watchInvite(context: Context, conv: String, callId: String) {
+        scope.launch {
+            try {
+                val response = AirdHttp.get(context, "/api/chat/call-ring")
+                if (response.ok) {
+                    val ring = response.json().optJSONObject("ring")
+                    val ringId = ring?.optString("call_id").orEmpty()
+                    val live = ring != null &&
+                        ring.optString("conversation_id") == conv &&
+                        (callId.isEmpty() || ringId.isEmpty() || ringId == callId)
+                    if (!live) {
+                        dropIfDead(context, conv, callId)
+                        return@launch
+                    }
+                }
+            } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+            }
+            delay(RING_WINDOW_MS)
+            dropIfDead(context, conv, callId)
+        }
+    }
+
+    fun restoreIncoming(context: Context, conversationId: String, callId: String, mode: String, from: String) {
         if (conversationId.isEmpty()) return
+        val current = _snapshot.value
+        if (current.phase == CallPhase.Incoming && current.conversationId == conversationId) {
+            ring(context)
+            return
+        }
+        if (current.phase != CallPhase.Idle) return
         _snapshot.value = CallSnapshot(
             phase = CallPhase.Incoming,
             conversationId = conversationId,
             callId = callId,
             peer = from.ifEmpty { "Incoming call" },
             mode = if (mode == "video") "video" else "audio",
-            status = "Incoming",
+            status = if (mode == "video") "Incoming video call" else "Incoming voice call",
         )
+        ring(context)
+    }
+
+    /** After the socket comes back: ring if the call is still live, else show a missed notice. */
+    fun recover(context: Context) {
+        app = context.applicationContext
+        scope.launch {
+            try {
+                val response = AirdHttp.get(context, "/api/chat/call-ring")
+                if (!response.ok) return@launch
+                val body = response.json()
+                val ring = body.optJSONObject("ring")
+                if (ring != null && ring.optString("conversation_id").isNotEmpty()) {
+                    if (!ring.has("type")) ring.put("type", "call_invite")
+                    onEvent(context, ring.toString())
+                    return@launch
+                }
+                val missed = body.optJSONObject("missed")
+                if (missed != null && missed.optString("conversation_id").isNotEmpty()) {
+                    if (!missed.has("type")) missed.put("type", "call_missed")
+                    onEvent(context, missed.toString())
+                }
+            } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+            }
+        }
+    }
+
+    fun joinMeet(context: Context, meetId: String, title: String): Boolean {
+        if (meetId.isBlank() || _snapshot.value.phase != CallPhase.Idle) return false
+        app = context.applicationContext
+        val started = generation
+        val route = CallDevices.defaultOutput(context, video = true)
+        val routeKey = CallDevices.outputKey(route)
+        _snapshot.value = CallSnapshot(
+            phase = CallPhase.Joining,
+            peer = title.ifBlank { "Meeting" },
+            mode = "video",
+            status = "Joining…",
+            speaker = routeKey == "speaker",
+            cameraOn = true,
+            output = routeKey,
+            playbackId = route.id,
+            meet = true,
+        )
+        scope.launch {
+            try {
+                val response = AirdHttp.send(context, "/api/meet/$meetId/token", "POST", JSONObject())
+                if (generation != started) return@launch
+                if (!response.ok) {
+                    val raw = response.json().optString("error").trim()
+                    val message = if (raw.isBlank() || raw.length > 160 || '<' in raw) "Could not join" else raw
+                    finish(context, message, signal = false, shade = null)
+                    return@launch
+                }
+                connect(
+                    context,
+                    response.json().optString("url"),
+                    response.json().optString("token"),
+                    video = true,
+                    camera = true,
+                )
+                if (generation == started && _snapshot.value.meet && _snapshot.value.phase == CallPhase.Joining) {
+                    markConnected(context)
+                }
+            } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                if (generation != started) return@launch
+                finish(context, "Could not join", signal = false, shade = null)
+            }
+        }
+        return true
     }
 
     fun start(context: Context, conversationId: String, peer: String, mode: String) {
+        app = context.applicationContext
         if (_snapshot.value.phase != CallPhase.Idle) return
+        val startedIn = generation
+        val route = CallDevices.defaultOutput(context, video = mode == "video")
+        val routeKey = CallDevices.outputKey(route)
         _snapshot.value = CallSnapshot(
             phase = CallPhase.Outgoing,
             conversationId = conversationId,
             peer = peer,
             mode = mode,
             status = "Calling…",
-            speaker = mode == "video",
+            speaker = routeKey == "speaker",
             cameraOn = mode == "video",
+            output = routeKey,
+            playbackId = route.id,
         )
         AirdTelecom.reportOutgoing(context, peer, mode == "video")
         scope.launch {
@@ -219,37 +431,87 @@ object CallController {
                     finish(context, response.json().optString("error", "Call failed"), signal = false, shade = null)
                     return@launch
                 }
+                if (generation != startedIn) return@launch
                 val callId = response.json().optString("call_id")
                 _snapshot.value = _snapshot.value.copy(callId = callId)
+                watchOutgoing(context, startedIn, callId)
                 connect(context, response.json().optString("url"), response.json().optString("token"), mode == "video")
             } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                if (generation != startedIn) return@launch
                 finish(context, err.message ?: "Call failed", signal = false, shade = null)
             }
         }
     }
 
-    fun accept(context: Context) {
+    /** Nobody picked up. Hang up for the caller and stop the other ring. */
+    private fun watchOutgoing(context: Context, startedIn: Int, callId: String) {
+        scope.launch {
+            delay(OUTGOING_WINDOW_MS)
+            val current = _snapshot.value
+            if (generation == startedIn && current.phase == CallPhase.Outgoing && current.callId == callId) {
+                finish(context, "No answer", signal = true, shade = null, telecomCause = DisconnectCause.MISSED)
+            }
+        }
+    }
+
+    fun accept(context: Context, withCamera: Boolean = false, micChecked: Boolean = false) {
+        app = context.applicationContext
         val current = _snapshot.value
         if (current.phase != CallPhase.Incoming) return
-        if (current.callId.isNotEmpty()) silenced.add(current.callId)
+        if (!micChecked && !hasMicrophone(context)) {
+            // Ask first. Joining without the permission used to fail the whole call.
+            answerWithCamera = withCamera
+            _micNeeded.value = true
+            launchIncomingCallActivity(context)
+            return
+        }
+        silence(current.callId)
         stopRing()
         dismiss(context, current.conversationId)
-        _snapshot.value = current.copy(phase = CallPhase.Joining, status = "Joining…", minimized = false)
+        val camera = withCamera && current.mode == "video"
+        val startedIn = generation
+        _snapshot.value = current.copy(phase = CallPhase.Joining, status = "Joining…", minimized = false, cameraOn = camera)
+        AirdTelecom.reportConnected(context, current.peer, camera)
+        AirdConnectionService.showJoining(context)
         scope.launch {
             try {
+                val live = AirdHttp.get(context, "/api/chat/call-ring")
+                if (generation != startedIn) return@launch
+                if (live.ok) {
+                    val ring = live.json().optJSONObject("ring")
+                    val ringId = ring?.optString("call_id").orEmpty()
+                    val still = ring != null &&
+                        ring.optString("conversation_id") == current.conversationId &&
+                        (current.callId.isEmpty() || ringId.isEmpty() || ringId == current.callId)
+                    if (!still) {
+                        finish(context, "", signal = false, shade = missedTitle(current.mode), telecomCause = DisconnectCause.MISSED)
+                        return@launch
+                    }
+                }
                 val response = AirdHttp.send(
                     context,
                     "/api/chat/conversations/${current.conversationId}/call",
                     "POST",
                     JSONObject().put("mode", current.mode).put("invite", false).put("call_id", current.callId),
                 )
+                if (generation != startedIn) return@launch
                 if (!response.ok) {
-                    finish(context, "Could not join", signal = false, shade = null)
+                    val gone = response.code == 409
+                    finish(
+                        context,
+                        if (gone) "" else "Could not join",
+                        signal = false,
+                        shade = if (gone) missedTitle(current.mode) else null,
+                        telecomCause = if (gone) DisconnectCause.MISSED else DisconnectCause.ERROR,
+                    )
                     return@launch
                 }
                 signal("call_accept", current.conversationId, current.callId)
-                connect(context, response.json().optString("url"), response.json().optString("token"), current.mode == "video")
+                connect(context, response.json().optString("url"), response.json().optString("token"), current.mode == "video", camera)
             } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                if (generation != startedIn) return@launch
                 finish(context, err.message ?: "Could not join", signal = false, shade = null)
             }
         }
@@ -257,8 +519,8 @@ object CallController {
 
     fun decline(context: Context) {
         val current = _snapshot.value
-        if (current.phase != CallPhase.Incoming && current.phase != CallPhase.Joining) return
-        if (current.callId.isNotEmpty()) silenced.add(current.callId)
+        if (current.phase != CallPhase.Incoming) return
+        silence(current.callId)
         signal("call_decline", current.conversationId, current.callId)
         finish(context, "", signal = false, shade = null, telecomCause = DisconnectCause.REJECTED)
     }
@@ -286,16 +548,93 @@ object CallController {
         }
     }
 
-    fun updateSpeakerState(isSpeaker: Boolean) {
-        _snapshot.value = _snapshot.value.copy(speaker = isSpeaker)
+    fun toggleSpeaker(context: Context) {
+        val outputs = CallDevices.audioOutputs(context, room)
+        val onSpeaker = _snapshot.value.speaker || _snapshot.value.output == "speaker"
+        val next = if (onSpeaker) {
+            outputs.firstOrNull { CallDevices.outputKey(it) == "earpiece" }
+                ?: outputs.firstOrNull { CallDevices.outputKey(it) == "headset" }
+        } else {
+            outputs.firstOrNull { CallDevices.outputKey(it) == "speaker" }
+        } ?: return
+        chooseOutput(context, next)
     }
 
-    fun toggleSpeaker(context: Context) {
-        val next = !_snapshot.value.speaker
-        val choice = if (next) "speaker" else "earpiece"
-        CallDevices.selectPlayback(context, room, choice)
-        _snapshot.value = _snapshot.value.copy(speaker = next, playbackId = choice)
+    fun onTelecomAudioRouteChanged(context: Context, isSpeaker: Boolean) {
+        val currentIsSpeaker = _snapshot.value.speaker || _snapshot.value.output == "speaker"
+        if (currentIsSpeaker != isSpeaker) {
+            val targetKey = if (isSpeaker) "speaker" else "earpiece"
+            val choice = CallDevices.audioOutputs(context, room).firstOrNull { CallDevices.outputKey(it) == targetKey }
+                ?: DeviceChoice(targetKey, targetKey.replaceFirstChar { it.uppercase() })
+            chooseOutput(context, choice)
+        }
+    }
+
+    private fun showRoute(context: Context, choice: DeviceChoice) {
+        val key = CallDevices.outputKey(choice)
+        val gen = ++routeHintGeneration
+        _snapshot.value = _snapshot.value.copy(
+            speaker = key == "speaker",
+            output = key,
+            playbackId = choice.id,
+            routeHint = CallDevices.hint(choice),
+        )
         updateProximity(context)
+        scope.launch {
+            delay(1500)
+            if (routeHintGeneration == gen) _snapshot.value = _snapshot.value.copy(routeHint = "")
+        }
+    }
+
+    fun chooseOutput(context: Context, choice: DeviceChoice) {
+        CallDevices.selectAudioOutput(context, room, choice)
+        showRoute(context, choice)
+    }
+
+    fun setCallMode(context: Context, video: Boolean) {
+        val current = _snapshot.value
+        if (current.phase == CallPhase.Idle || current.phase == CallPhase.Incoming) return
+        applyMode(context, video, enableCamera = video, notifyPeer = true)
+    }
+
+    private fun applyMode(context: Context, video: Boolean, enableCamera: Boolean, notifyPeer: Boolean) {
+        val current = _snapshot.value
+        if (current.phase == CallPhase.Idle) return
+        val mode = if (video) "video" else "audio"
+        val cameraOn = when {
+            !video -> false
+            enableCamera -> true
+            else -> current.cameraOn
+        }
+        if (current.mode == mode && current.cameraOn == cameraOn) return
+        var next = current.copy(mode = mode, cameraOn = cameraOn)
+        CallDevices.noteCallVideo(video)
+        if (video && current.output != "headset") {
+            val choice = CallDevices.defaultOutput(context, video = true)
+            CallDevices.play(context, room, choice, lock = false)
+            val key = CallDevices.outputKey(choice)
+            next = next.copy(speaker = key == "speaker", output = key, playbackId = choice.id)
+        }
+        if (!video) next = next.copy(sharing = false)
+        val hint = if (video) "Video call" else "Voice call"
+        val gen = ++routeHintGeneration
+        _snapshot.value = next.copy(routeHint = hint)
+        if (!video && current.sharing) stopShare(context)
+        updateProximity(context)
+        scope.launch {
+            try {
+                if (!cameraOn) _localVideo.value = null
+                room?.localParticipant?.setCameraEnabled(cameraOn)
+                syncLocalVideo(cameraOn = cameraOn)
+            } catch (_: Exception) {
+            }
+        }
+        if (notifyPeer) signal("call_mode", current.conversationId, current.callId, mode)
+        AirdConnectionService.showInCall(context, next.peer.ifEmpty { "Aird Chat" }, video, cameraOn)
+        scope.launch {
+            delay(1500)
+            if (routeHintGeneration == gen) _snapshot.value = _snapshot.value.copy(routeHint = "")
+        }
     }
 
     fun toggleCamera() {
@@ -307,11 +646,7 @@ object CallController {
         scope.launch {
             try {
                 room?.localParticipant?.setCameraEnabled(next)
-                if (next) {
-                    val pub = room?.localParticipant?.getTrackPublication(Track.Source.CAMERA)
-                    val track = pub?.track as? VideoTrack
-                    if (track != null) _localVideo.value = track
-                }
+                syncLocalVideo(cameraOn = next)
             } catch (_: Exception) {
             }
         }
@@ -352,10 +687,10 @@ object CallController {
     }
 
     fun selectPlayback(context: Context, id: String) {
-        CallDevices.selectPlayback(context, room, id)
-        val speaker = id == "speaker" || CallDevices.playback(context, room).firstOrNull { it.id == id }?.label.equals("Speaker", true)
-        _snapshot.value = _snapshot.value.copy(playbackId = id, speaker = speaker)
-        updateProximity(context)
+        val choice = CallDevices.audioOutputs(context, room).firstOrNull { it.id == id }
+            ?: CallDevices.audioOutputs(context, room).firstOrNull { CallDevices.outputKey(it) == id }
+            ?: DeviceChoice(id, id)
+        chooseOutput(context, choice)
     }
 
     fun selectMicrophone(context: Context, id: String) {
@@ -424,34 +759,140 @@ object CallController {
     }
 
     fun minimize() {
+        _backgroundOnly.value = false
+        _snapshot.value = _snapshot.value.copy(minimized = true)
+    }
+
+    fun hideBackground() {
+        _backgroundOnly.value = true
         _snapshot.value = _snapshot.value.copy(minimized = true)
     }
 
     fun expand() {
+        _backgroundOnly.value = false
         _snapshot.value = _snapshot.value.copy(minimized = false)
     }
 
-    private suspend fun connect(context: Context, url: String, token: String, video: Boolean) {
+    /** Cellular and other metered links. Wi-Fi and ethernet stay on the sharper HD profile. */
+    private fun meteredNetwork(context: Context): Boolean {
+        val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
+        val caps = manager.getNetworkCapabilities(manager.activeNetwork) ?: return false
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        ) {
+            return false
+        }
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) return true
+        return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
+    }
+
+    /**
+     * One hardware H.264 stream. Simulcast VP8 was uploading several layers at once and
+     * the default encoder kept 30 fps by shrinking the picture, which is why the same
+     * link looked soft next to a single-stream call.
+     */
+    private fun callRoomOptions(context: Context): RoomOptions {
+        val metered = meteredNetwork(context)
+        val capture = if (metered) VideoCaptureParameter(960, 540, 15) else VideoCaptureParameter(1280, 720, 24)
+        val encoding = if (metered) VideoEncoding(900_000, 15) else VideoEncoding(2_000_000, 24)
+        return RoomOptions(
+            adaptiveStream = false,
+            dynacast = true,
+            videoTrackCaptureDefaults = LocalVideoTrackOptions(captureParams = capture),
+            videoTrackPublishDefaults = VideoTrackPublishDefaults(
+                videoEncoding = encoding,
+                simulcast = false,
+                videoCodec = VideoCodec.H264.codecName,
+                backupCodec = BackupVideoCodec(
+                    codec = VideoCodec.VP8.codecName,
+                    encoding = encoding,
+                    simulcast = false,
+                ),
+                degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION,
+            ),
+        )
+    }
+
+    private suspend fun connect(context: Context, url: String, token: String, video: Boolean, camera: Boolean = video) {
         if (url.isEmpty() || token.isEmpty()) {
             finish(context, "Call is not configured", signal = false, shade = null)
             return
         }
+        mediaUrl = url
+        mediaToken = token
+        mediaVideo = video
+        mediaCamera = camera
+        val gen = generation
         val audio = context.getSystemService(AudioManager::class.java)
         audio.mode = AudioManager.MODE_IN_COMMUNICATION
-        @Suppress("DEPRECATION")
-        audio.isSpeakerphoneOn = video
-        val next = LiveKit.create(context.applicationContext)
+        val next = LiveKit.create(context.applicationContext, callRoomOptions(context))
+        CallDevices.prepareRouter(next, speakerDefault = video)
         room = next
+        CallDevices.onRouteChanged = { choice -> showRoute(context, choice) }
+        val routed = CallDevices.begin(context, next, video)
+        val routedKey = CallDevices.outputKey(routed)
+        _snapshot.value = _snapshot.value.copy(
+            speaker = routedKey == "speaker",
+            output = routedKey,
+            playbackId = routed.id,
+        )
         events?.cancel()
-        val gen = generation
         events = scope.launch {
             next.events.collect { event -> if (gen == generation) onRoomEvent(context, event) }
         }
         next.connect(url, token)
-        next.localParticipant.setMicrophoneEnabled(true)
-        if (video) next.localParticipant.setCameraEnabled(true)
-        _snapshot.value = _snapshot.value.copy(speaker = video, cameraOn = video)
-        AirdConnectionService.showInCall(context, _snapshot.value.peer.ifEmpty { "Aird Chat" }, video)
+        if (generation != gen) {
+            try {
+                next.disconnect()
+            } catch (_: Exception) {
+            }
+            return
+        }
+        // A blocked microphone or camera must not fail the call. Join listen-only instead.
+        var hint = ""
+        val micOn = hasMicrophone(context) && try {
+            next.localParticipant.setMicrophoneEnabled(true)
+            true
+        } catch (err: Exception) {
+            if (err is kotlinx.coroutines.CancellationException) throw err
+            false
+        }
+        if (!micOn) {
+            _snapshot.value = _snapshot.value.copy(muted = true)
+            hint = "Microphone is off. Allow it in Settings to talk."
+        }
+        var cameraOn = camera
+        if (camera) {
+            cameraOn = try {
+                next.localParticipant.setCameraEnabled(true)
+                true
+            } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                false
+            }
+            if (!cameraOn && hint.isEmpty()) hint = "Camera is off. Allow it in Settings to share video."
+        }
+        if (generation != gen || _snapshot.value.phase == CallPhase.Idle) return
+        val output = _snapshot.value.output.ifEmpty { if (video) "speaker" else "earpiece" }
+        val playback = _snapshot.value.playbackId.ifEmpty { output }
+        _snapshot.value = _snapshot.value.copy(
+            speaker = output == "speaker",
+            cameraOn = cameraOn,
+            output = output,
+            playbackId = playback,
+            routeHint = hint.ifEmpty { _snapshot.value.routeHint },
+        )
+        if (hint.isNotEmpty()) {
+            scope.launch {
+                delay(6000)
+                if (_snapshot.value.routeHint == hint) _snapshot.value = _snapshot.value.copy(routeHint = "")
+            }
+        }
+        CallDevices.reapply(context, next)
+        if (generation != gen || _snapshot.value.phase == CallPhase.Idle) return
+        AirdConnectionService.showInCall(context, _snapshot.value.peer.ifEmpty { "Aird Chat" }, video, cameraOn)
+        syncLocalVideo(next, cameraOn)
+        watchLocalVideo(next, gen)
         if (next.remoteParticipants.isNotEmpty()) markConnected(context)
     }
 
@@ -461,28 +902,42 @@ object CallController {
                 val track = event.track
                 if (track is VideoTrack && event.publication.source != Track.Source.SCREEN_SHARE) _remoteVideo.value = track
                 if (track is VideoTrack && event.publication.source == Track.Source.SCREEN_SHARE) _remoteVideo.value = track
+                if (event.publication.kind == Track.Kind.AUDIO) CallDevices.reapply(context, room)
                 markConnected(context)
             }
-            is RoomEvent.ParticipantConnected -> markConnected(context)
-            is RoomEvent.ParticipantDisconnected -> {
-                val active = room
-                if (active != null && active.remoteParticipants.isEmpty()) {
-                    val phase = _snapshot.value.phase
-                    if (phase == CallPhase.Live || phase == CallPhase.Joining || phase == CallPhase.Outgoing) {
-                        finish(context, "Call ended", signal = false, shade = null, telecomCause = DisconnectCause.REMOTE)
-                    }
+            is RoomEvent.ParticipantConnected -> {
+                remoteDrop?.cancel()
+                markConnected(context)
+            }
+            is RoomEvent.ParticipantDisconnected -> watchRemoteDrop(context)
+            is RoomEvent.Reconnecting -> {
+                remoteDrop?.cancel()
+                val phase = _snapshot.value.phase
+                if (phase == CallPhase.Live || phase == CallPhase.Joining || phase == CallPhase.Outgoing) {
+                    _snapshot.value = _snapshot.value.copy(status = "Reconnecting…")
                 }
             }
+            is RoomEvent.Reconnected -> {
+                remoteDrop?.cancel()
+                mediaTries = 0
+                mediaRecovering = false
+                reapplyMedia(context)
+                markConnected(context)
+            }
             is RoomEvent.TrackPublished -> {
+                if (event.publication.kind == Track.Kind.AUDIO) CallDevices.reapply(context, room)
                 if (event.participant != room?.localParticipant) return
                 val track = event.publication.track as? VideoTrack ?: return
                 if (event.publication.source == Track.Source.SCREEN_SHARE) _screenVideo.value = track
-                else if (event.publication.source == Track.Source.CAMERA) _localVideo.value = track
+                else _localVideo.value = track
             }
             is RoomEvent.TrackMuted -> {
                 if (event.publication.source == Track.Source.CAMERA) {
-                    if (event.participant == room?.localParticipant) _localVideo.value = null
-                    else _remoteVideo.value = null
+                    if (event.participant == room?.localParticipant) {
+                        if (!_snapshot.value.cameraOn) _localVideo.value = null
+                    } else {
+                        _remoteVideo.value = null
+                    }
                 }
             }
             is RoomEvent.TrackUnmuted -> {
@@ -503,8 +958,19 @@ object CallController {
                 }
             }
             is RoomEvent.Disconnected -> {
-                if (_snapshot.value.phase != CallPhase.Idle) {
-                    finish(context, "Call ended", signal = false, shade = null, telecomCause = DisconnectCause.REMOTE)
+                if (event.reason == DisconnectReason.CLIENT_INITIATED) return
+                val phase = _snapshot.value.phase
+                if (phase == CallPhase.Idle) return
+                if (event.room !== room && room != null) return
+                when (event.reason) {
+                    DisconnectReason.ROOM_DELETED,
+                    DisconnectReason.ROOM_CLOSED,
+                    DisconnectReason.PARTICIPANT_REMOVED,
+                    DisconnectReason.DUPLICATE_IDENTITY,
+                    DisconnectReason.USER_REJECTED,
+                    DisconnectReason.SERVER_SHUTDOWN,
+                    -> finish(context, "Call ended", signal = false, shade = null, telecomCause = DisconnectCause.REMOTE)
+                    else -> recoverMedia(context)
                 }
             }
             else -> Unit
@@ -516,6 +982,8 @@ object CallController {
         if (current.phase != CallPhase.Outgoing && current.phase != CallPhase.Joining && current.phase != CallPhase.Live) return
         stopRing()
         dismiss(context, current.conversationId)
+        mediaTries = 0
+        mediaRecovering = false
         if (current.phase != CallPhase.Live || current.status != "Connected") {
             _snapshot.value = current.copy(phase = CallPhase.Live, status = "Connected")
         }
@@ -523,10 +991,130 @@ object CallController {
         AirdTelecom.activate()
     }
 
+    private fun watchRemoteDrop(context: Context) {
+        if (_snapshot.value.meet) return
+        val phase = _snapshot.value.phase
+        if (phase != CallPhase.Live && phase != CallPhase.Joining) return
+        val active = room ?: return
+        if (active.remoteParticipants.isNotEmpty()) return
+        remoteDrop?.cancel()
+        val gen = generation
+        remoteDrop = scope.launch {
+            delay(REMOTE_GRACE_MS)
+            if (generation != gen) return@launch
+            val still = _snapshot.value.phase
+            if (still != CallPhase.Live && still != CallPhase.Joining) return@launch
+            if (room?.remoteParticipants?.isNotEmpty() == true) return@launch
+            finish(context, "Call ended", signal = false, shade = null, telecomCause = DisconnectCause.REMOTE)
+        }
+    }
+
+    private fun recoverMedia(context: Context) {
+        val phase = _snapshot.value.phase
+        if (phase != CallPhase.Live && phase != CallPhase.Joining && phase != CallPhase.Outgoing) return
+        if (mediaRecovering) return
+        if (mediaTries >= MEDIA_TRIES || mediaUrl.isEmpty()) {
+            finish(context, "Call dropped", signal = true, shade = null)
+            return
+        }
+        mediaRecovering = true
+        mediaTries += 1
+        val gen = generation
+        val conv = _snapshot.value.conversationId
+        val callId = _snapshot.value.callId
+        val video = mediaVideo
+        val camera = mediaCamera
+        _snapshot.value = _snapshot.value.copy(status = "Reconnecting…")
+        scope.launch {
+            delay(1_000L * mediaTries)
+            if (generation != gen) return@launch
+            try {
+                var url = mediaUrl
+                var token = mediaToken
+                if (conv.isNotEmpty()) {
+                    val remint = AirdHttp.send(
+                        context,
+                        "/api/chat/conversations/$conv/call",
+                        "POST",
+                        JSONObject().put("mode", if (video) "video" else "audio").put("invite", false).put("call_id", callId),
+                    )
+                    if (generation != gen) return@launch
+                    if (remint.ok) {
+                        url = remint.json().optString("url").ifEmpty { url }
+                        token = remint.json().optString("token").ifEmpty { token }
+                    } else if (remint.code == 409) {
+                        finish(context, "Call ended", signal = false, shade = null, telecomCause = DisconnectCause.REMOTE)
+                        return@launch
+                    }
+                }
+                connect(context, url, token, video, camera)
+                mediaRecovering = false
+            } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                mediaRecovering = false
+                if (generation == gen) recoverMedia(context)
+            }
+        }
+    }
+
+    private fun reapplyMedia(context: Context) {
+        val active = room ?: return
+        val current = _snapshot.value
+        scope.launch {
+            try {
+                if (!current.muted && hasMicrophone(context)) active.localParticipant.setMicrophoneEnabled(true)
+                if (current.cameraOn) {
+                    active.localParticipant.setCameraEnabled(true)
+                    syncLocalVideo(active, true)
+                }
+                CallDevices.reapply(context, active)
+            } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+            }
+        }
+    }
+
+    private fun syncLocalVideo(active: Room? = room, cameraOn: Boolean = _snapshot.value.cameraOn) {
+        val live = active ?: return
+        if (!cameraOn) {
+            _localVideo.value = null
+            return
+        }
+        val pubs = live.localParticipant.videoTrackPublications
+        val camera = pubs.firstNotNullOfOrNull { (pub, track) ->
+            if (pub.source == Track.Source.CAMERA) track as? VideoTrack else null
+        } ?: pubs.firstNotNullOfOrNull { (pub, track) ->
+            if (pub.source != Track.Source.SCREEN_SHARE) track as? VideoTrack else null
+        }
+        if (camera != null) _localVideo.value = camera
+    }
+
+    private fun watchLocalVideo(live: Room, gen: Int) {
+        localWatch?.cancel()
+        localWatch = scope.launch {
+            live.localParticipant::videoTrackPublications.flow.collect {
+                if (generation != gen || room !== live) return@collect
+                syncLocalVideo(live)
+            }
+        }
+    }
+
     private fun finish(context: Context, message: String, signal: Boolean, shade: String?, telecomCause: Int = DisconnectCause.LOCAL) {
+        app = context.applicationContext
         val current = _snapshot.value
         if (current.phase == CallPhase.Idle && current.status.isEmpty() && message.isEmpty()) return
+        _micNeeded.value = false
+        answerWithCamera = false
+        remoteDrop?.cancel()
+        remoteDrop = null
+        mediaRecovering = false
+        mediaTries = 0
+        mediaUrl = ""
+        mediaToken = ""
         _pipClose.value = _pipClose.value + 1
+        _backgroundOnly.value = false
+        CallDevices.onRouteChanged = null
+        CallDevices.release(context)
         AirdTelecom.end(telecomCause)
         releaseProximity()
         generation += 1
@@ -534,8 +1122,10 @@ object CallController {
         if (signal && current.conversationId.isNotEmpty() && current.phase != CallPhase.Idle) {
             signal("call_end", current.conversationId, current.callId)
         }
-        if (current.callId.isNotEmpty()) silenced.add(current.callId)
+        silence(current.callId)
         events?.cancel()
+        localWatch?.cancel()
+        localWatch = null
         val active = room
         room = null
         _remoteVideo.value = null
@@ -553,10 +1143,6 @@ object CallController {
         dismiss(context, current.conversationId)
         ProjectionService.stop(context)
         AirdConnectionService.showIdle(context)
-        val audio = context.getSystemService(AudioManager::class.java)
-        audio.mode = AudioManager.MODE_NORMAL
-        @Suppress("DEPRECATION")
-        audio.isSpeakerphoneOn = false
         if (shade != null) shade(context, shade, current.peer, current.conversationId)
         if (message.isEmpty()) {
             _snapshot.value = CallSnapshot()
@@ -564,7 +1150,7 @@ object CallController {
         }
         _snapshot.value = CallSnapshot(status = message, peer = current.peer, mode = current.mode)
         scope.launch {
-            delay(3000)
+            delay(1800)
             if (generation == gen && _snapshot.value.phase == CallPhase.Idle && _snapshot.value.status == message) {
                 _snapshot.value = CallSnapshot()
             }
@@ -575,12 +1161,55 @@ object CallController {
         return current.phase != CallPhase.Idle && current.conversationId == conversationId
     }
 
-    private fun signal(type: String, conversationId: String, callId: String) {
+    private fun signal(type: String, conversationId: String, callId: String, mode: String? = null) {
         if (conversationId.isEmpty()) return
-        AirdSocket.send(JSONObject().put("type", type).put("conversation_id", conversationId).put("call_id", callId).toString())
+        val payload = JSONObject().put("type", type).put("conversation_id", conversationId).put("call_id", callId)
+        if (!mode.isNullOrEmpty()) payload.put("mode", mode)
+        if (AirdSocket.send(payload.toString())) return
+        // The socket is down. A lost decline or end leaves the other side ringing, so go over HTTP.
+        val context = app ?: return
+        scope.launch {
+            repeat(4) { attempt ->
+                try {
+                    val response = AirdHttp.send(
+                        context,
+                        "/api/chat/conversations/$conversationId/call/signal",
+                        "POST",
+                        payload,
+                    )
+                    if (response.ok || response.code in 400..499) return@launch
+                } catch (err: Exception) {
+                    if (err is kotlinx.coroutines.CancellationException) throw err
+                }
+                delay(1000L shl attempt)
+            }
+        }
+    }
+
+    private fun missedTitle(mode: String): String = if (mode == "video") "Missed video call" else "Missed voice call"
+
+    private var ringWakeLock: android.os.PowerManager.WakeLock? = null
+
+    fun launchIncomingCallActivity(context: Context) {
+        val current = _snapshot.value
+        if (current.phase != CallPhase.Incoming) return
+        acquireRingWakeLock(context)
+        try {
+            val callIntent = InternalLaunch.stamp(context, Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT
+                putExtra("action", "incoming_call")
+                putExtra("conversation_id", current.conversationId)
+                putExtra("call_id", current.callId)
+                putExtra("call_mode", current.mode)
+                putExtra("call_from", current.peer)
+            })
+            com.aird.IncomingCallReceiver.openFromBackground(context, callIntent)
+        } catch (_: Exception) {
+        }
     }
 
     private fun ring(context: Context) {
+        acquireRingWakeLock(context)
         if (ringer?.isPlaying == true) return
         val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE) ?: return
         ringer = RingtoneManager.getRingtone(context.applicationContext, uri)?.apply {
@@ -593,67 +1222,38 @@ object CallController {
         }
     }
 
+    private fun acquireRingWakeLock(context: Context) {
+        try {
+            if (ringWakeLock?.isHeld != true) {
+                val power = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+                @Suppress("DEPRECATION")
+                ringWakeLock = power?.newWakeLock(
+                    android.os.PowerManager.FULL_WAKE_LOCK or android.os.PowerManager.ACQUIRE_CAUSES_WAKEUP or android.os.PowerManager.ON_AFTER_RELEASE,
+                    "aird:IncomingCallRingWakeLock"
+                )
+                ringWakeLock?.acquire(30 * 1000L)
+            }
+        } catch (_: Exception) {
+        }
+    }
+
     private fun stopRing() {
         try {
             ringer?.stop()
         } catch (_: Exception) {
         }
         ringer = null
+        releaseRingWakeLock()
     }
 
-    private fun showNotification(context: Context) {
-        val current = _snapshot.value
-        val accept = PendingIntent.getBroadcast(
-            context,
-            (current.conversationId + "accept").hashCode(),
-            Intent(context, IncomingCallReceiver::class.java).apply {
-                action = IncomingCallReceiver.ACTION_ACCEPT
-                putExtra(IncomingCallReceiver.KEY_CONVERSATION, current.conversationId)
-                putExtra(IncomingCallReceiver.KEY_CALL, current.callId)
-                putExtra(IncomingCallReceiver.KEY_MODE, current.mode)
-                putExtra(IncomingCallReceiver.KEY_FROM, current.peer)
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-        )
-        val decline = PendingIntent.getBroadcast(
-            context,
-            (current.conversationId + "decline").hashCode(),
-            Intent(context, IncomingCallReceiver::class.java).apply {
-                action = IncomingCallReceiver.ACTION_DECLINE
-                putExtra(IncomingCallReceiver.KEY_CONVERSATION, current.conversationId)
-                putExtra(IncomingCallReceiver.KEY_CALL, current.callId)
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
-        )
-        val open = PendingIntent.getActivity(
-            context,
-            ("call-open:" + current.conversationId).hashCode(),
-            Intent(context, MainActivity::class.java).apply {
-                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
-                putExtra("action", "incoming_call")
-            },
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-        )
-        val title = if (current.mode == "video") "Incoming video call" else "Incoming voice call"
-        val builder = NotificationCompat.Builder(context, AirdConnectionService.CALL_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
-            .setContentTitle(title)
-            .setContentText(current.peer)
-            .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(NotificationCompat.PRIORITY_MAX)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .setVibrate(longArrayOf(0, 500, 500, 500))
-            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-            .setOngoing(true)
-            .setFullScreenIntent(open, true)
-            .setContentIntent(open)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setStyle(NotificationCompat.CallStyle.forIncomingCall(Person.Builder().setName(current.peer).build(), decline, accept))
-        } else {
-            builder.addAction(android.R.drawable.ic_menu_call, "Accept", accept)
-            builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", decline)
+    private fun releaseRingWakeLock() {
+        try {
+            if (ringWakeLock?.isHeld == true) {
+                ringWakeLock?.release()
+            }
+        } catch (_: Exception) {
         }
-        context.getSystemService(NotificationManager::class.java).notify(callNotificationId(current.conversationId), builder.build())
+        ringWakeLock = null
     }
 
     private fun shade(context: Context, title: String, peer: String, conversationId: String) {
@@ -661,15 +1261,15 @@ object CallController {
         val open = PendingIntent.getActivity(
             context,
             ("shade:$conversationId").hashCode(),
-            Intent(context, MainActivity::class.java).apply {
+            InternalLaunch.stamp(context, Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                 putExtra("action", "open_chat")
                 putExtra("conversation_id", conversationId)
-            },
+            }),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
-        val notification = NotificationCompat.Builder(context, AirdConnectionService.CALL_CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_phone_call)
+        val notification = NotificationCompat.Builder(context, AirdConnectionService.CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_call)
             .setContentTitle(title)
             .setContentText(peer.ifEmpty { "Aird" })
             .setCategory(NotificationCompat.CATEGORY_CALL)
@@ -680,8 +1280,39 @@ object CallController {
     }
 
     private fun dismiss(context: Context, conversationId: String) {
+        AirdConnectionService.dismissIncoming(context)
         if (conversationId.isEmpty()) return
-        context.getSystemService(NotificationManager::class.java).cancel(callNotificationId(conversationId))
+        val manager = context.getSystemService(NotificationManager::class.java)
+        manager.cancel(callNotificationId(conversationId))
+        manager.cancel(("missed:$conversationId").hashCode())
+    }
+
+    private fun silence(callId: String) {
+        if (callId.isEmpty()) return
+        synchronized(silenced) {
+            silenced.add(callId)
+            val extra = silenced.size - 40
+            if (extra > 0) {
+                val drop = silenced.take(extra)
+                silenced.removeAll(drop.toSet())
+            }
+        }
+    }
+
+    private fun seenMissed(context: Context, callId: String): Boolean {
+        if (callId.isEmpty()) return false
+        val ids = context.getSharedPreferences("aird_missed_calls", Context.MODE_PRIVATE)
+            .getStringSet("ids", emptySet()) ?: emptySet()
+        return callId in ids
+    }
+
+    private fun markMissed(context: Context, callId: String) {
+        if (callId.isEmpty()) return
+        val prefs = context.getSharedPreferences("aird_missed_calls", Context.MODE_PRIVATE)
+        val ids = (prefs.getStringSet("ids", emptySet()) ?: emptySet()).toMutableList()
+        if (callId in ids) return
+        ids.add(callId)
+        prefs.edit().putStringSet("ids", ids.takeLast(20).toSet()).apply()
     }
 
     private fun callNotificationId(conversationId: String): Int = ("call:$conversationId").hashCode()
@@ -716,7 +1347,8 @@ object CallController {
 
     private fun updateProximity(context: Context) {
         val current = _snapshot.value
-        val needsProximity = current.phase == CallPhase.Live && current.mode == "audio" && !current.speaker
+        val earpiece = current.output == "earpiece" || (current.output.isEmpty() && !current.speaker)
+        val needsProximity = current.phase == CallPhase.Live && current.mode == "audio" && earpiece
         if (needsProximity) {
             if (proximityWakeLock?.isHeld != true) {
                 val power = context.applicationContext.getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager

@@ -12,34 +12,70 @@ object ChatE2E {
     private var identity: ChatCrypto.Identity? = null
     private var username: String = ""
     private val keys = mutableMapOf<String, ByteArray>()
+    @Volatile private var generation = 0
+
+    fun clear() {
+        generation += 1
+        identity = null
+        username = ""
+        keys.clear()
+    }
+
+    suspend fun clearKey(convId: String) = lock.withLock {
+        keys.remove(convId)
+    }
 
     suspend fun prepare(context: Context, user: String) = lock.withLock {
-        username = user
+        val gen = generation
+        if (user.isNotBlank()) username = user
         if (identity != null) return@withLock
-        val response = AirdHttp.get(context, "/api/chat/e2e/identity")
-        val backup = response.json().optJSONObject("backup")
-        val loaded = backup?.let { readIdentity(it) }
-        identity = loaded ?: ChatCrypto.generateIdentity().also { fresh ->
+        if (username.isBlank()) return@withLock
+        val response = try {
+            AirdHttp.get(context, "/api/chat/e2e/identity")
+        } catch (_: Exception) {
+            return@withLock
+        }
+        if (!response.ok || gen != generation) return@withLock
+        val root = response.json()
+        if (root.has("backup") && !root.isNull("backup")) {
+            val loaded = root.optJSONObject("backup")?.let { readIdentity(it) } ?: return@withLock
+            if (gen != generation) return@withLock
+            identity = loaded
+        } else {
+            val fresh = ChatCrypto.generateIdentity()
             val bundle = JSONObject()
                 .put("v", 1)
                 .put("kind", "aird-chat-e2e-identity")
-                .put("username", user)
+                .put("username", username)
                 .put("publicJwk", JSONObject(fresh.publicJson()))
                 .put("privateJwk", JSONObject(fresh.privateJson()))
                 .put("kid", fresh.kid())
-            AirdHttp.send(context, "/api/chat/e2e/identity", "PUT", JSONObject().put("backup", bundle))
+            val saved = AirdHttp.send(context, "/api/chat/e2e/identity", "PUT", JSONObject().put("backup", bundle))
+            if (!saved.ok || gen != generation) return@withLock
+            identity = fresh
         }
         val current = identity ?: return@withLock
+        if (gen != generation) return@withLock
         AirdHttp.send(context, "/api/chat/e2e/keys", "PUT", JSONObject().put("public_jwk", JSONObject(current.publicJson())))
     }
 
     suspend fun decrypt(context: Context, convId: String, payload: JSONObject?): String? {
         if (payload == null || payload.optInt("v") != 1) return null
+        val iv = payload.optString("iv")
+        val ct = payload.optString("ct")
+        if (iv.isEmpty() || ct.isEmpty()) return null
         val raw = keyFor(context, convId) ?: return null
         return try {
-            ChatCrypto.decrypt(raw, convId, payload.optString("iv"), payload.optString("ct"))
+            ChatCrypto.decrypt(raw, convId, iv, ct)
         } catch (_: Exception) {
-            null
+            clearKey(convId)
+            val fresh = keyFor(context, convId) ?: return null
+            if (fresh.contentEquals(raw)) return null
+            try {
+                ChatCrypto.decrypt(fresh, convId, iv, ct)
+            } catch (_: Exception) {
+                null
+            }
         }
     }
 
@@ -51,11 +87,25 @@ object ChatE2E {
 
     private suspend fun keyFor(context: Context, convId: String): ByteArray? = lock.withLock {
         keys[convId]?.let { return@withLock it }
+        val response = try {
+            AirdHttp.get(context, "/api/chat/conversations/$convId/e2e")
+        } catch (err: Exception) {
+            if (err is kotlinx.coroutines.CancellationException) throw err
+            return@withLock null
+        }
+        // A failed read must never look like "no key yet". That would mint a
+        // random key nobody else can unwrap.
+        if (!response.ok) return@withLock null
+        val state = response.json()
+        val serverKey = state.optString("conv_key")
+        ChatCrypto.decodeKey(serverKey)?.let {
+            keys[convId] = it
+            return@withLock it
+        }
         val me = identity ?: return@withLock null
-        val state = AirdHttp.get(context, "/api/chat/conversations/$convId/e2e").json()
         val wraps = state.optJSONObject("wraps") ?: JSONObject()
         val pubs = state.optJSONObject("keys") ?: JSONObject()
-        val mine = wraps.optJSONObject(username)
+        val mine = wrapFor(wraps, username)
         var raw: ByteArray? = null
         if (mine != null) {
             val epk = mine.optJSONObject("epk")
@@ -72,7 +122,9 @@ object ChatE2E {
                 null
             }
         }
-        if (raw == null && wraps.length() > 0) return@withLock null
+        val existing = serverKey.isNotEmpty() || wraps.length() > 0
+        if (raw == null && existing) return@withLock null
+        val minted = raw == null
         if (raw == null) raw = ChatCrypto.randomKey()
         val next = JSONObject()
         var changed = false
@@ -101,12 +153,112 @@ object ChatE2E {
             )
             changed = true
         }
-        if (changed && next.length() > 0) {
-            val saved = AirdHttp.send(context, "/api/chat/conversations/$convId/e2e", "PUT", JSONObject().put("wraps", next))
-            if (!saved.ok) return@withLock null
+        // A key nobody can unwrap is worse than no key.
+        val encoded = ChatCrypto.encodeKey(raw)
+        if (minted && next.length() == 0) return@withLock null
+        val publishKey = minted || serverKey != encoded
+        if (changed || publishKey) {
+            val body = JSONObject()
+            if (next.length() > 0) body.put("wraps", next)
+            if (publishKey) body.put("conv_key", encoded)
+            val saved = try {
+                AirdHttp.send(context, "/api/chat/conversations/$convId/e2e", "PUT", body)
+            } catch (err: Exception) {
+                if (err is kotlinx.coroutines.CancellationException) throw err
+                null
+            }
+            if (minted && (saved == null || !saved.ok)) return@withLock null
         }
         keys[convId] = raw
         raw
+    }
+
+    private fun wrapFor(wraps: JSONObject, user: String): JSONObject? {
+        if (user.isEmpty()) return null
+        wraps.optJSONObject(user)?.let { return it }
+        val names = wraps.keys()
+        while (names.hasNext()) {
+            val name = names.next()
+            if (name.equals(user, true)) return wraps.optJSONObject(name)
+        }
+        return null
+    }
+
+    fun currentUsername(): String = username
+
+    fun hasIdentity(): Boolean = identity != null
+
+    suspend fun exportBackup(context: Context? = null): String? = lock.withLock {
+        if (identity == null && context != null && username.isNotEmpty()) {
+            val response = try {
+                AirdHttp.get(context, "/api/chat/e2e/identity")
+            } catch (_: Exception) {
+                null
+            }
+            if (response?.ok == true) {
+                val root = response.json()
+                if (root.has("backup") && !root.isNull("backup")) {
+                    identity = root.optJSONObject("backup")?.let { readIdentity(it) }
+                }
+            }
+        }
+        val me = identity ?: return@withLock null
+        val owner = username.ifBlank { return@withLock null }
+        val bundle = JSONObject()
+            .put("v", 1)
+            .put("kind", "aird-chat-e2e-identity")
+            .put("username", owner)
+            .put("exported_at", java.time.Instant.now().toString())
+            .put("publicJwk", JSONObject(me.publicJson()))
+            .put("privateJwk", JSONObject(me.privateJson()))
+            .put("kid", me.kid())
+        bundle.toString(2)
+    }
+
+    suspend fun importBackup(context: Context, jsonStr: String): Result<Unit> = lock.withLock {
+        try {
+            if (jsonStr.length > 65_536) {
+                return Result.failure(IllegalArgumentException("Invalid key backup file"))
+            }
+            val bundle = JSONObject(jsonStr.trim().removePrefix("\uFEFF"))
+            if (bundle.optInt("v") != 1 || bundle.optString("kind") != "aird-chat-e2e-identity") {
+                return Result.failure(IllegalArgumentException("Invalid key backup file"))
+            }
+            val pub = bundle.optJSONObject("publicJwk")
+            val kid = bundle.optString("kid")
+            val loaded = readIdentity(bundle)
+            if (pub == null || kid.isEmpty() || loaded == null) {
+                return Result.failure(IllegalArgumentException("Backup file is missing key material"))
+            }
+            if (pub.optString("x") != loaded.x || pub.optString("y") != loaded.y) {
+                return Result.failure(IllegalArgumentException("Invalid key backup file"))
+            }
+            val owner = bundle.optString("username").trim()
+            if (owner.isEmpty()) {
+                return Result.failure(IllegalArgumentException("Backup file has no username"))
+            }
+            val me = username
+            if (me.isNotEmpty() && owner != me) {
+                return Result.failure(IllegalArgumentException("This backup belongs to $owner, not $me"))
+            }
+            val saved = AirdHttp.send(context, "/api/chat/e2e/identity", "PUT", JSONObject().put("backup", bundle))
+            if (!saved.ok) {
+                val err = saved.json().optString("error").ifBlank { "Could not import key" }
+                return Result.failure(IllegalStateException(err))
+            }
+            identity = loaded
+            username = owner
+            keys.clear()
+            generation += 1
+            AirdHttp.send(context, "/api/chat/e2e/keys", "PUT", JSONObject().put("public_jwk", JSONObject(loaded.publicJson())))
+            Result.success(Unit)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: org.json.JSONException) {
+            Result.failure(IllegalArgumentException("Invalid key backup file"))
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException(e.message ?: "Could not import key"))
+        }
     }
 
     private fun readIdentity(backup: JSONObject): ChatCrypto.Identity? {

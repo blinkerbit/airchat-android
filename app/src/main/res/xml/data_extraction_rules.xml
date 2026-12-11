@@ -1,19 +1,21 @@
-<?xml version="1.0" encoding="utf-8"?><!--
-   Sample data extraction rules file; uncomment and customize as necessary.
-   See https://developer.android.com/about/versions/12/backup-restore#xml-changes
-   for details.
--->
+<?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
-        <!-- TODO: Use <include> and <exclude> to control what is backed up.
-        <include .../>
-        <exclude .../>
-        -->
+        <exclude domain="root" path="app_webview" />
+        <exclude domain="root" path="app_webview_cache" />
+        <exclude domain="file" path="chat-files" />
+        <exclude domain="file" path="chat-outbox.json" />
+        <exclude domain="file" path="chat-outbox.json.part" />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="aird.xml" />
     </cloud-backup>
-    <!--
     <device-transfer>
-        <include .../>
-        <exclude .../>
+        <exclude domain="root" path="app_webview" />
+        <exclude domain="root" path="app_webview_cache" />
+        <exclude domain="file" path="chat-files" />
+        <exclude domain="file" path="chat-outbox.json" />
+        <exclude domain="file" path="chat-outbox.json.part" />
+        <exclude domain="database" path="." />
+        <exclude domain="sharedpref" path="aird.xml" />
     </device-transfer>
-    -->
 </data-extraction-rules>

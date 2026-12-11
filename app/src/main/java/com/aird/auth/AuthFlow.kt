@@ -126,7 +126,7 @@ object AuthFlow {
 
     /**
      * Opens the browser sign-in. Returns false when the server has no app sign-in
-     * (an older Aird), so the caller can use the in-app web sign-in instead.
+     * (an older Aird), so the caller can say so.
      */
     suspend fun begin(activity: Context, server: String): Boolean {
         remember(activity)
@@ -269,7 +269,7 @@ object AuthFlow {
     internal fun expire() {
         val context = appContext ?: return
         clearTokens(context)
-        Session.expire()
+        Session.expire(context)
     }
 
     /** Forget this phone's sign-in and ask Authentik to revoke it. The next sign-in asks for the account again. */
@@ -329,7 +329,7 @@ object AuthFlow {
                     if (response.code == 400 || response.code == 401) {
                         // The refresh token ran out or was revoked.
                         clearTokens(context)
-                        Session.expire()
+                        Session.expire(context)
                     }
                     return null
                 }

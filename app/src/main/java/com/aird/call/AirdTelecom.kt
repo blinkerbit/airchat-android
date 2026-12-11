@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.telecom.CallAudioState
 import android.telecom.Connection
 import android.telecom.ConnectionRequest
 import android.telecom.ConnectionService
@@ -51,6 +52,8 @@ object AirdTelecom {
     private var registered = false
     private var reporting = false
     private var connection: AirdCallConnection? = null
+    private var session = 0
+    private var endedSession = 0
 
     fun register(context: Context) {
         if (registered) return
@@ -72,16 +75,46 @@ object AirdTelecom {
         }
     }
 
-    fun reportIncoming(context: Context, peer: String, video: Boolean) {
+    fun reportConnected(context: Context, peer: String, video: Boolean) {
         onMain {
+            val live = connection
+            if (live != null) {
+                live.setActive()
+                return@onMain
+            }
             val app = context.applicationContext
-            if (connection != null || reporting) return@onMain
+            if (reporting) return@onMain
+            session += 1
             register(app)
             val telecom = app.getSystemService(TelecomManager::class.java) ?: return@onMain
             val extras = Bundle().apply {
                 putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle(app))
                 putParcelable(TelecomManager.EXTRA_INCOMING_CALL_ADDRESS, address(peer))
                 putBoolean(EXTRA_VIDEO, video)
+                putBoolean(EXTRA_ACTIVE, true)
+                putString(EXTRA_LABEL, if (video) "$peer, video call" else "$peer, voice call")
+            }
+            reporting = true
+            try {
+                telecom.addNewIncomingCall(handle(app), extras)
+            } catch (_: Exception) {
+                reporting = false
+            }
+        }
+    }
+
+    fun reportIncoming(context: Context, peer: String, video: Boolean) {
+        onMain {
+            val app = context.applicationContext
+            if (connection != null || reporting) return@onMain
+            session += 1
+            register(app)
+            val telecom = app.getSystemService(TelecomManager::class.java) ?: return@onMain
+            val extras = Bundle().apply {
+                putParcelable(TelecomManager.EXTRA_PHONE_ACCOUNT_HANDLE, handle(app))
+                putParcelable(TelecomManager.EXTRA_INCOMING_CALL_ADDRESS, address(peer))
+                putBoolean(EXTRA_VIDEO, video)
+                putString(EXTRA_LABEL, if (video) "$peer, video call" else "$peer, voice call")
             }
             reporting = true
             try {
@@ -96,6 +129,7 @@ object AirdTelecom {
         onMain {
             val app = context.applicationContext
             if (connection != null || reporting) return@onMain
+            session += 1
             register(app)
             val telecom = app.getSystemService(TelecomManager::class.java) ?: return@onMain
             val extras = Bundle().apply {
@@ -113,7 +147,7 @@ object AirdTelecom {
 
     fun attach(context: Context, request: ConnectionRequest?, outgoing: Boolean): Connection {
         val call = AirdCallConnection(context.applicationContext, request)
-        if (CallController.snapshot.value.phase == CallPhase.Idle) {
+        if (session <= endedSession || CallController.snapshot.value.phase == CallPhase.Idle) {
             reporting = false
             call.release(DisconnectCause.CANCELED)
             return call
@@ -121,7 +155,8 @@ object AirdTelecom {
         connection?.release(DisconnectCause.OTHER)
         connection = call
         reporting = false
-        if (outgoing) call.setDialing() else call.setRinging()
+        val active = request?.extras?.getBoolean(EXTRA_ACTIVE) == true
+        if (active) call.setActive() else if (outgoing) call.setDialing() else call.setRinging()
         return call
     }
 
@@ -133,16 +168,24 @@ object AirdTelecom {
         onMain { connection?.setActive() }
     }
 
+    fun setSpeaker(speakerOn: Boolean) {
+        onMain {
+            val route = if (speakerOn) CallAudioState.ROUTE_SPEAKER else CallAudioState.ROUTE_EARPIECE
+            connection?.setAudioRoute(route)
+        }
+    }
+
     fun drop(call: Connection) {
         if (connection === call) connection = null
     }
 
     fun end(cause: Int) {
         onMain {
+            endedSession = session
             reporting = false
-            val current = connection ?: return@onMain
+            val current = connection
             connection = null
-            current.release(cause)
+            current?.release(cause)
         }
     }
 
@@ -161,6 +204,8 @@ object AirdTelecom {
 
     private const val ACCOUNT_ID = "aird"
     const val EXTRA_VIDEO = "video"
+    const val EXTRA_LABEL = "label"
+    const val EXTRA_ACTIVE = "active"
 }
 
 private class AirdCallConnection(
@@ -174,19 +219,40 @@ private class AirdCallConnection(
         audioModeIsVoip = true
         val target = request?.address ?: Uri.fromParts(PhoneAccount.SCHEME_SIP, "aird", null)
         setAddress(target, TelecomManager.PRESENTATION_ALLOWED)
-        setCallerDisplayName(target.schemeSpecificPart ?: "Aird", TelecomManager.PRESENTATION_ALLOWED)
+        val label = request?.extras?.getString(AirdTelecom.EXTRA_LABEL)
+        setCallerDisplayName(label ?: target.schemeSpecificPart ?: "Aird", TelecomManager.PRESENTATION_ALLOWED)
         val video = request?.extras?.getBoolean(AirdTelecom.EXTRA_VIDEO) == true
         if (video) videoState = VideoProfile.STATE_BIDIRECTIONAL
+    }
+
+    override fun onCallAudioStateChanged(state: CallAudioState?) {
+        super.onCallAudioStateChanged(state)
+        if (state == null) return
+        val isSpeaker = state.route == CallAudioState.ROUTE_SPEAKER
+        CallController.onTelecomAudioRouteChanged(app, isSpeaker)
     }
 
     fun release(cause: Int) {
         if (released) return
         released = true
+        AirdTelecom.drop(this)
+        try {
+            videoState = VideoProfile.STATE_AUDIO_ONLY
+        } catch (_: Exception) {
+        }
         try {
             setDisconnected(DisconnectCause(cause))
+        } catch (_: Exception) {
+        }
+        try {
             destroy()
         } catch (_: Exception) {
         }
+    }
+
+    override fun onShowIncomingCallUi() {
+        if (released) return
+        CallController.launchIncomingCallActivity(app)
     }
 
     override fun onAnswer() {
