@@ -20,7 +20,7 @@ import kotlinx.serialization.Serializable
 @Serializable data object SettingsRoute
 @Serializable data object SharedWithMeRoute
 @Serializable data object PollsRoute
-@Serializable data object SecureRoute
+@Serializable data class SecureRoute(val peer: String = "")
 @Serializable data object StarredRoute
 @Serializable data object SessionsRoute
 @Serializable data class StorageRoute(val path: String = "")
@@ -57,7 +57,7 @@ interface AppNavigator {
     fun openSettings()
     fun openSharedWithMe()
     fun openPolls()
-    fun openSecure()
+    fun openSecure(peer: String = "")
     fun openStarred()
     fun openSessions()
     fun openStorage(path: String = "")

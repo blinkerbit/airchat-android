@@ -26,6 +26,8 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -128,7 +130,6 @@ fun CallScreen() {
     val answerVideo = colors.online
     val decline = colors.danger
     val onOverlay = Color.White
-    var menu by remember { mutableStateOf("") }
     var controlsVisible by remember { mutableStateOf(true) }
     var lastInteract by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val cameraPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -299,88 +300,67 @@ fun CallScreen() {
                                 .padding(horizontal = 14.dp, vertical = 6.dp),
                         )
                     }
-                    Row(
-                        Modifier.fillMaxWidth().padding(horizontal = 8.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (call.phase == CallPhase.Incoming) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CallButton(answer, Icons.Default.Call, "Answer") { CallController.accept(context, withCamera = false) }
-                                Text("Answer", color = onOverlay, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
-                            }
-                            if (call.mode == "video") {
+                    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                        Row(
+                            Modifier.horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp),
+                            horizontalArrangement = Arrangement.spacedBy(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (call.phase == CallPhase.Incoming) {
                                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                    CallButton(answerVideo, Icons.Default.Videocam, "Video") {
-                                        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-                                        if (granted) CallController.accept(context, withCamera = true) else answerWithVideo.launch(Manifest.permission.CAMERA)
-                                    }
-                                    Text("Video", color = onOverlay, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                                    CallButton(answer, Icons.Default.Call, "Answer") { CallController.accept(context, withCamera = false) }
+                                    Text("Answer", color = onOverlay, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
                                 }
-                            }
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                CallButton(decline, Icons.Default.CallEnd, "Decline") { CallController.decline(context) }
-                                Text("Decline", color = onOverlay, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
-                            }
-                        } else {
-                            CallButton(glass, if (call.muted) Icons.Default.MicOff else Icons.Default.Mic, "Mute") {
-                                CallController.toggleMute()
-                                bumpControls()
-                            }
-                            Box {
-                                var audioChoices by remember { mutableStateOf(emptyList<DeviceChoice>()) }
-                                val audioIcon = when (call.output) {
-                                    "speaker" -> Icons.AutoMirrored.Filled.VolumeUp
-                                    "headset" -> Icons.Default.Headphones
-                                    else -> Icons.Default.Phone
-                                }
-                                val audioName = when (call.output) {
-                                    "speaker" -> "Speaker"
-                                    "headset" -> "Headset"
-                                    else -> "Earpiece"
-                                }
-                                CallButton(glass, audioIcon, audioName) {
-                                    bumpControls()
-                                    audioChoices = CallDevices.audioOutputs(context, CallController.room())
-                                    val hasHeadset = audioChoices.any { CallDevices.outputKey(it) == "headset" }
-                                    if (hasHeadset || audioChoices.size > 2) {
-                                        menu = if (menu == "audio") "" else "audio"
-                                    } else {
-                                        CallController.toggleSpeaker(context)
+                                if (call.mode == "video") {
+                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                        CallButton(answerVideo, Icons.Default.Videocam, "Video") {
+                                            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                                            if (granted) CallController.accept(context, withCamera = true) else answerWithVideo.launch(Manifest.permission.CAMERA)
+                                        }
+                                        Text("Video", color = onOverlay, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
                                     }
                                 }
-                                AudioMenu(
-                                    open = menu == "audio",
-                                    devices = audioChoices,
-                                    onDismiss = { menu = "" },
-                                    onSelect = { choice ->
-                                        menu = ""
-                                        CallController.chooseOutput(context, choice)
-                                        bumpControls()
-                                    },
-                                )
-                            }
-                            if (call.mode == "video") {
-                                CallButton(glass, if (call.cameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff, "Camera") {
-                                    CallController.toggleCamera()
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    CallButton(decline, Icons.Default.CallEnd, "Decline") { CallController.decline(context) }
+                                    Text("Decline", color = onOverlay, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
+                                }
+                            } else {
+                                CallButton(glass, if (call.muted) Icons.Default.MicOff else Icons.Default.Mic, "Mute") {
+                                    CallController.toggleMute()
                                     bumpControls()
                                 }
-                                if (call.cameraOn) {
-                                    CallButton(glass, Icons.Default.Cameraswitch, "Switch Camera") {
-                                        CallController.switchCamera(context)
+                                val speakerOn = call.speaker || call.output == "speaker"
+                                CallButton(
+                                    color = if (speakerOn) Color.White else glass,
+                                    icon = Icons.AutoMirrored.Filled.VolumeUp,
+                                    label = "Speaker",
+                                    tint = if (speakerOn) Color(0xFF111827) else Color.White,
+                                ) {
+                                    CallController.toggleSpeaker(context)
+                                    bumpControls()
+                                }
+                                if (call.mode == "video") {
+                                    CallButton(glass, if (call.cameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff, "Camera") {
+                                        CallController.toggleCamera()
                                         bumpControls()
                                     }
-                                }
-                                CallButton(glass, if (call.sharing) Icons.Default.StopScreenShare else Icons.Default.ScreenShare, "Share") {
-                                    bumpControls()
-                                    if (call.sharing) CallController.stopShare(context)
-                                    else {
-                                        val manager = context.getSystemService(MediaProjectionManager::class.java)
-                                        capture.launch(manager.createScreenCaptureIntent())
+                                    if (call.cameraOn) {
+                                        CallButton(glass, Icons.Default.Cameraswitch, "Switch Camera") {
+                                            CallController.switchCamera(context)
+                                            bumpControls()
+                                        }
+                                    }
+                                    CallButton(glass, if (call.sharing) Icons.Default.StopScreenShare else Icons.Default.ScreenShare, "Share") {
+                                        bumpControls()
+                                        if (call.sharing) CallController.stopShare(context)
+                                        else {
+                                            val manager = context.getSystemService(MediaProjectionManager::class.java)
+                                            capture.launch(manager.createScreenCaptureIntent())
+                                        }
                                     }
                                 }
+                                CallButton(decline, Icons.Default.CallEnd, "End") { CallController.hangUp(context) }
                             }
-                            CallButton(decline, Icons.Default.CallEnd, "End") { CallController.hangUp(context) }
                         }
                     }
                 }
@@ -425,8 +405,8 @@ fun CallScreen() {
                         ) {
                             CallButton(glass, Icons.Default.KeyboardArrowDown, "Minimize") {
                                 bumpControls()
-                                val activity = context as? MainActivity
-                                if (activity?.enterCallPip() != true) CallController.minimize()
+                                CallController.minimize()
+                                (context as? MainActivity)?.leaveCallPip()
                             }
                             Text(
                                 "Minimize",
@@ -548,7 +528,7 @@ fun CallBubble() {
             Modifier.align(Alignment.TopEnd)
                 .offset { IntOffset(bubble.x.roundToInt(), bubble.y.roundToInt()) }
                 .padding(top = 72.dp, end = 12.dp)
-                .size(width = 200.dp, height = 356.dp)
+                .size(width = 132.dp, height = 196.dp)
                 .background(Color.Black, RoundedCornerShape(20.dp)),
         ) {
             if (feed != null) {
@@ -592,40 +572,16 @@ fun CallBubble() {
                 horizontalArrangement = Arrangement.SpaceEvenly,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                PressIconButton(onClick = CallController::toggleMute, modifier = Modifier.size(44.dp)) {
-                    Icon(if (call.muted) Icons.Default.MicOff else Icons.Default.Mic, contentDescription = "Mute", tint = Color.White)
+                PressIconButton(onClick = CallController::toggleMute, modifier = Modifier.size(36.dp)) {
+                    Icon(if (call.muted) Icons.Default.MicOff else Icons.Default.Mic, contentDescription = "Mute", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
-                PressIconButton(onClick = { CallController.hangUp(context) }, modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Default.CallEnd, contentDescription = "End", tint = colors.danger)
+                PressIconButton(onClick = { CallController.hangUp(context) }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Default.CallEnd, contentDescription = "End", tint = colors.danger, modifier = Modifier.size(18.dp))
                 }
-                IconButton(onClick = { CallController.expand() }, modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Default.OpenInFull, contentDescription = "Maximize", tint = Color.White)
+                IconButton(onClick = { CallController.expand() }, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Default.OpenInFull, contentDescription = "Maximize", tint = Color.White, modifier = Modifier.size(18.dp))
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun AudioMenu(
-    open: Boolean,
-    devices: List<DeviceChoice>,
-    onDismiss: () -> Unit,
-    onSelect: (DeviceChoice) -> Unit,
-) {
-    DropdownMenu(expanded = open, onDismissRequest = onDismiss) {
-        DropdownMenuItem(text = { Text("Audio Output", fontWeight = FontWeight.Bold) }, onClick = {}, enabled = false)
-        devices.forEach { device ->
-            val icon = when {
-                device.label.contains("Bluetooth", true) -> "🎧 "
-                device.label.contains("Speaker", true) -> "🔊 "
-                device.label.contains("Earpiece", true) -> "👂 "
-                else -> "🎧 "
-            }
-            DropdownMenuItem(
-                text = { Text("$icon${device.label}") },
-                onClick = { onSelect(device) },
-            )
         }
     }
 }
@@ -657,9 +613,15 @@ private fun IncomingKind(video: Boolean) {
 }
 
 @Composable
-private fun CallButton(color: Color, icon: ImageVector, label: String, onClick: () -> Unit) {
+private fun CallButton(
+    color: Color,
+    icon: ImageVector,
+    label: String,
+    tint: Color = Color.White,
+    onClick: () -> Unit,
+) {
     PressIconButton(onClick = onClick, modifier = Modifier.size(48.dp).clip(CircleShape).background(color)) {
-        Icon(icon, contentDescription = label, tint = Color.White)
+        Icon(icon, contentDescription = label, tint = tint)
     }
 }
 

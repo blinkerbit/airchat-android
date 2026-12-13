@@ -5,6 +5,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
@@ -222,6 +223,13 @@ fun AirdRoot() {
             val outcome = call.phase == CallPhase.Idle && call.status.isNotEmpty()
             val showCall = outcome || pip || (call.phase != CallPhase.Idle && !call.minimized)
             val showBubble = call.minimized && call.mode == "video" && call.phase != CallPhase.Idle && !pip && !backgroundOnly
+            val canUseAppDuringCall = !pip && !call.minimized && (
+                call.phase == CallPhase.Live || call.phase == CallPhase.Outgoing || call.phase == CallPhase.Joining
+            )
+            BackHandler(enabled = canUseAppDuringCall) {
+                CallController.minimize()
+                (context as? MainActivity)?.leaveCallPip()
+            }
             AnimatedVisibility(visible = showCall, modifier = Modifier.fillMaxSize(), enter = appear, exit = ExitTransition.None) { CallScreen() }
             AnimatedVisibility(visible = showBubble, modifier = Modifier.fillMaxSize(), enter = appear, exit = ExitTransition.None) { CallBubble() }
         }

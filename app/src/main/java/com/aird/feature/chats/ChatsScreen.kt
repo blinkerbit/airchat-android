@@ -144,8 +144,7 @@ fun ChatsScreen(
         EnhancedSecureHub.reveal()
         EnhancedSecureHub.ensureStarted()
         if (room != null) EnhancedSecureHub.show(room)
-        if (peer != null) EnhancedSecureHub.start(peer)
-        navigator.openSecure()
+        navigator.openSecure(if (room != null) "" else peer.orEmpty())
     }
 
     Scaffold(
@@ -353,7 +352,7 @@ private fun FilterRow(ui: ChatsUi, onFilter: (ChatFilter) -> Unit) {
                 selected = selected,
                 onClick = { onFilter(f) },
                 label = {
-                    Text(if (count > 0 && f != ChatFilter.Groups) "${f.label}  $count" else f.label, style = MaterialTheme.typography.labelLarge.merge(TabularNumbers))
+                    Text(chipLabel(f, count), style = MaterialTheme.typography.labelLarge.merge(TabularNumbers))
                 },
                 leadingIcon = if (selected) {
                     { Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(FilterChipDefaults.IconSize)) }
@@ -364,6 +363,13 @@ private fun FilterRow(ui: ChatsUi, onFilter: (ChatFilter) -> Unit) {
             )
         }
     }
+}
+
+private fun chipLabel(filter: ChatFilter, count: Int): String = when {
+    filter == ChatFilter.Requests && count == 1 -> "1 invite"
+    filter == ChatFilter.Requests && count > 1 -> "$count invites"
+    count > 0 && filter == ChatFilter.Unread -> "Unread  $count"
+    else -> filter.label
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -410,14 +416,17 @@ private fun ChatRow(
             )
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     Text(
                         row.name,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = if (unread) FontWeight.Bold else FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier.weight(1f),
                     )
                     if (row.muted) {
                         Icon(
@@ -427,11 +436,11 @@ private fun ChatRow(
                             modifier = Modifier.padding(start = Spacing.xs).size(15.dp),
                         )
                     }
-                    Spacer(Modifier.weight(1f))
                     Text(
                         row.time,
                         style = MaterialTheme.typography.labelMedium.merge(TabularNumbers),
                         color = if (unread && !row.muted) colors.primary else colors.onSurfaceVariant,
+                        maxLines = 1,
                         modifier = Modifier.padding(start = Spacing.sm),
                     )
                 }

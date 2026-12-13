@@ -688,19 +688,22 @@ fun Composer(
                 },
             )
             if (canSend) {
+                val accent = LocalChatAccent.current
+                val sendColor = accent ?: MaterialTheme.colorScheme.primary
+                val sendOn = if (accent != null) contrastOn(accent) else MaterialTheme.colorScheme.onPrimary
                 Box(
                     modifier = Modifier
                         .padding(end = 2.dp)
                         .size(36.dp)
                         .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary),
+                        .background(sendColor),
                     contentAlignment = Alignment.Center
                 ) {
                     PressIconButton(onClick = onSend, modifier = Modifier.size(36.dp), enabled = canSend) {
                         Icon(
                             Icons.AutoMirrored.Filled.Send,
                             contentDescription = "Send",
-                            tint = MaterialTheme.colorScheme.onPrimary,
+                            tint = sendOn,
                             modifier = Modifier.size(18.dp)
                         )
                     }

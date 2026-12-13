@@ -46,6 +46,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialShapes
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
@@ -88,8 +89,13 @@ import com.aird.designsystem.theme.Spacing
 import com.aird.discovery.DiscoveryManager
 import com.aird.security.HostPolicy
 import com.aird.session.AirdHttp
+import com.aird.session.enableAppPasskeys
+import com.aird.session.passkeyFailure
+import com.aird.session.passkeysAvailable
 import com.aird.session.Session
+import com.aird.session.signInWithPasskey
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -115,7 +121,8 @@ fun LoginScreen(onSignedIn: () -> Unit) {
     val saved = remember { ServerStore.get(context) }
     var browsing by remember { mutableStateOf(false) }
     var server by remember { mutableStateOf(saved) }
-    var username by remember { mutableStateOf("") }
+    var username by remember { mutableStateOf(Session.lastUsername(context)) }
+    var passkeys by remember { mutableStateOf(false) }
     var password by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
@@ -125,6 +132,14 @@ fun LoginScreen(onSignedIn: () -> Unit) {
     DisposableEffect(Unit) {
         DiscoveryManager.onResume(context)
         onDispose { DiscoveryManager.onPause() }
+    }
+
+    LaunchedEffect(server) {
+        passkeys = false
+        if (!ServerStore.isValid(server)) return@LaunchedEffect
+        delay(400)
+        ServerStore.set(context, server)
+        passkeys = passkeysAvailable(context)
     }
 
     LaunchedEffect(Unit) {
@@ -204,6 +219,36 @@ fun LoginScreen(onSignedIn: () -> Unit) {
                 }
             } catch (_: Exception) {
                 error = "Could not reach the server."
+                false
+            }
+            busy = false
+            if (ok) onSignedIn()
+        }
+    }
+
+    fun usePasskey() {
+        if (busy) return
+        val user = username.trim()
+        if (!ServerStore.isValid(server)) {
+            error = "Use https, or http on your local network."
+            return
+        }
+        if (user.isEmpty()) {
+            error = "Enter your username, then use the passkey."
+            return
+        }
+        busy = true
+        error = ""
+        ServerStore.set(context, server)
+        scope.launch {
+            val ok = try {
+                val name = signInWithPasskey(context, user)
+                Session.markSignedIn(context, name)
+                if (!Session.signedIn.value) Session.probe(context)
+                true
+            } catch (e: Exception) {
+                val message = passkeyFailure(e)
+                if (message.isNotEmpty()) error = message
                 false
             }
             busy = false
@@ -336,6 +381,23 @@ fun LoginScreen(onSignedIn: () -> Unit) {
         ) {
             if (busy) AirdLoading(size = 24.dp) else Text("Sign in")
         }
+        if (passkeys) {
+            Spacer(Modifier.height(Spacing.sm))
+            OutlinedButton(
+                onClick = { usePasskey() },
+                enabled = !busy,
+                modifier = Modifier.fillMaxWidth().height(52.dp),
+            ) {
+                Text("Sign in with passkey")
+            }
+            Text(
+                "Uses a passkey saved on this phone. A phone without one still uses the browser, which asks for a code.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.fillMaxWidth().padding(top = Spacing.sm),
+            )
+        }
         Spacer(Modifier.height(Spacing.sm))
         TextButton(
             onClick = { openBrowser() },
@@ -406,6 +468,7 @@ private fun BrowserLogin(onSignedIn: () -> Unit, onClose: () -> Unit, onFail: (S
                     settings.allowUniversalAccessFromFileURLs = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                     settings.setGeolocationEnabled(false)
+                    enableAppPasskeys()
                     setInitialScale(0)
                     CookieManager.getInstance().setAcceptCookie(true)
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)

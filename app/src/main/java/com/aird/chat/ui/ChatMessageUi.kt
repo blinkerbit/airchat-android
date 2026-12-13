@@ -638,6 +638,24 @@ fun MessageRow(
     }
 }
 
+val LocalChatAccent = staticCompositionLocalOf<Color?> { null }
+
+fun storedAccentColor(argb: Long?): Color? {
+    if (argb == null) return null
+    val packed = argb.toInt()
+    return Color(
+        red = android.graphics.Color.red(packed) / 255f,
+        green = android.graphics.Color.green(packed) / 255f,
+        blue = android.graphics.Color.blue(packed) / 255f,
+        alpha = android.graphics.Color.alpha(packed) / 255f,
+    )
+}
+
+fun contrastOn(color: Color): Color {
+    val luminance = 0.2126f * color.red + 0.7152f * color.green + 0.0722f * color.blue
+    return if (luminance > 0.6f) Color(0xFF111318) else Color.White
+}
+
 @Composable
 private fun Bubble(
     message: ChatMessage,
@@ -651,8 +669,13 @@ private fun Bubble(
     onOpen: (ChatAttachment) -> Unit,
     onFile: (ChatAttachment) -> Unit,
 ) {
-    val fg = if (mine) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
-    val defaultBg = if (mine) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
+    val accent = LocalChatAccent.current
+    val fg = if (mine) {
+        if (accent != null) contrastOn(accent) else MaterialTheme.colorScheme.onPrimary
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+    val defaultBg = if (mine) accent ?: MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
     val targetBg = if (highlighted) MaterialTheme.colorScheme.tertiaryContainer else defaultBg
     val animatedBg by animateColorAsState(
         targetValue = targetBg,

@@ -1,6 +1,8 @@
 package com.aird.chat.ui
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -52,11 +54,13 @@ import androidx.compose.runtime.collectAsState
 import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.ProcessLifecycleOwner
+import com.aird.AirdConnectionService
 import com.aird.AppForeground
 import com.aird.chat.crypto.ChatCrypto
 import com.aird.session.AirdSocket
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import java.math.BigInteger
 import java.security.AlgorithmParameters
@@ -199,6 +203,10 @@ internal object EnhancedSecureHub {
     private var windowOpen = false
     private val dead = LinkedHashSet<String>()
     private var appContext: Context? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var connectTimeout: Runnable? = null
+
+    private enum class SocketSend { Ok, Waiting, Failed }
 
     private val _view = MutableStateFlow<SecureView?>(null)
     val view: StateFlow<SecureView?> = _view
@@ -228,8 +236,22 @@ internal object EnhancedSecureHub {
 
     fun ensureStarted() {
         if (!started.compareAndSet(false, true)) return
+        appContext?.let { ctx ->
+            val user = com.aird.session.Session.username.value
+            if (user.isNotBlank()) {
+                kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO).launch {
+                    try {
+                        com.aird.chat.data.ChatE2E.prepare(ctx, user)
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        }
         AirdSocket.addListener { raw -> onSocket(raw) }
-        AirdSocket.addOpenListener { rejoin() }
+        AirdSocket.addOpenListener {
+            rejoin()
+            retryPendingInvite()
+        }
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStop(owner: LifecycleOwner) {
                 onAppBackground()
@@ -287,16 +309,11 @@ internal object EnhancedSecureHub {
     private fun onAppBackground() {
         if (!screenInteractive()) return
         val ids = rooms.filterValues { room ->
-            !room.preserve && !(room.requested && viewing != room.roomId)
+            !room.preserve && room.open
         }.keys.toList()
-        val pending = _pendingPeer.value.isNotEmpty() && !armPreserve
-        if (ids.isEmpty() && !pending) return
-        val close = (viewing != null && viewing in ids) || (pending && viewing == null)
+        if (ids.isEmpty()) return
+        val close = viewing != null && viewing in ids
         ids.forEach { end(it) }
-        if (pending) {
-            dropInFlight()
-            note("")
-        }
         if (close) {
             windowOpen = false
             _sealed.value = true
@@ -322,6 +339,57 @@ internal object EnhancedSecureHub {
         while (dead.size > 32) dead.remove(dead.first())
     }
 
+    private fun clearConnectTimeout() {
+        connectTimeout?.let { mainHandler.removeCallbacks(it) }
+        connectTimeout = null
+    }
+
+    private fun armConnectTimeout(peer: String) {
+        clearConnectTimeout()
+        val name = peer.trim()
+        if (name.isEmpty()) return
+        val task = Runnable {
+            if (draft?.first == name && _pendingPeer.value == name) {
+                draft = null
+                _pendingPeer.value = ""
+                fail("Chat is offline. Wait until Settings shows Connected, then try again.")
+            }
+        }
+        connectTimeout = task
+        mainHandler.postDelayed(task, 15_000L)
+    }
+
+    private fun sendEnhanced(payload: String): SocketSend {
+        val ctx = appContext
+        if (ctx != null) AirdConnectionService.start(ctx)
+        return when (AirdSocket.sendWhenReady(payload, ctx)) {
+            AirdSocket.SendOutcome.Delivered -> SocketSend.Ok
+            AirdSocket.SendOutcome.Queued -> SocketSend.Waiting
+            AirdSocket.SendOutcome.Offline -> {
+                if (AirdSocket.link.value != AirdSocket.Link.Offline) SocketSend.Waiting
+                else SocketSend.Failed
+            }
+        }
+    }
+
+    private fun retryPendingInvite() {
+        val pending = draft ?: return
+        val name = pending.first
+        if (_pendingPeer.value != name) return
+        val payload = JSONObject()
+            .put("type", "enhanced_invite")
+            .put("peer", name)
+            .toString()
+        when (sendEnhanced(payload)) {
+            SocketSend.Ok -> {
+                clearConnectTimeout()
+                note("Waiting for $name to accept")
+            }
+            SocketSend.Waiting -> note("Connecting…")
+            SocketSend.Failed -> Unit
+        }
+    }
+
     fun start(peer: String) {
         val name = peer.trim()
         if (name.isEmpty()) {
@@ -337,32 +405,50 @@ internal object EnhancedSecureHub {
                 publish()
                 return
             }
-            if (existing.identity != null && !sendJoin(existing)) {
-                fail("Chat connection is not open")
-                return
+            if (existing.identity == null) {
+                rooms.remove(existing.roomId)
+            } else {
+                when (sendJoin(existing)) {
+                    SocketSend.Failed -> {
+                        rooms.remove(existing.roomId)
+                    }
+                    SocketSend.Waiting -> {
+                        note("Connecting…")
+                        viewing = existing.roomId
+                        publish()
+                        return
+                    }
+                    SocketSend.Ok -> {
+                        viewing = existing.roomId
+                        publish()
+                        return
+                    }
+                }
             }
-            viewing = existing.roomId
-            publish()
-            return
         }
         val keys = EnhancedCrypto.generateKeyPair()
         draft = name to keys
         _pendingPeer.value = name
         _sealed.value = false
-        val sent = AirdSocket.send(
-            JSONObject()
-                .put("type", "enhanced_invite")
-                .put("peer", name)
-                .put("epk", publicJwk(keys))
-                .toString(),
-        )
-        if (!sent) {
-            draft = null
-            _pendingPeer.value = ""
-            fail("Chat connection is not open")
-            return
+        val payload = JSONObject()
+            .put("type", "enhanced_invite")
+            .put("peer", name)
+            .toString()
+        when (sendEnhanced(payload)) {
+            SocketSend.Failed -> {
+                draft = null
+                _pendingPeer.value = ""
+                fail("Chat is offline. Open the Chats tab until it shows Connected, then try again.")
+            }
+            SocketSend.Waiting -> {
+                armConnectTimeout(name)
+                note("Sending secure chat request to $name…")
+            }
+            SocketSend.Ok -> {
+                clearConnectTimeout()
+                note("Waiting for $name to accept")
+            }
         }
-        note("Waiting for $name to accept")
     }
 
     fun accept(roomId: String) {
@@ -371,11 +457,15 @@ internal object EnhancedSecureHub {
         val keys = EnhancedCrypto.generateKeyPair()
         room.identity = keys
         room.requested = false
-        if (!sendJoin(room)) {
-            room.identity = null
-            room.requested = true
-            fail("Chat connection is not open")
-            return
+        when (sendJoin(room)) {
+            SocketSend.Failed -> {
+                room.identity = null
+                room.requested = true
+                if (!_noticeError.value) fail("Chat connection is not open")
+                return
+            }
+            SocketSend.Waiting -> note("Connecting…")
+            SocketSend.Ok -> Unit
         }
         viewing = room.roomId
         note("Waiting for ${room.peer} to accept")
@@ -408,19 +498,24 @@ internal object EnhancedSecureHub {
             fail(err.message ?: "Could not send")
             return false
         }
-        val sent = AirdSocket.send(
-            JSONObject()
-                .put("type", "enhanced_msg")
-                .put("room_id", room.roomId)
-                .put("message_id", messageId)
-                .put("v", 1)
-                .put("iv", iv)
-                .put("ct", ct)
-                .toString(),
-        )
-        if (!sent) {
-            fail("Chat connection is not open")
-            return false
+        val payload = JSONObject()
+            .put("type", "enhanced_msg")
+            .put("room_id", room.roomId)
+            .put("message_id", messageId)
+            .put("v", 1)
+            .put("iv", iv)
+            .put("ct", ct)
+            .toString()
+        when (sendEnhanced(payload)) {
+            SocketSend.Failed -> {
+                fail("Chat connection is not open")
+                return false
+            }
+            SocketSend.Waiting -> {
+                note("Connecting…")
+                return false
+            }
+            SocketSend.Ok -> Unit
         }
         room.messages.add(SecureLine(messageId, body, mine = true, status = ""))
         trim(room)
@@ -483,10 +578,21 @@ internal object EnhancedSecureHub {
             end(room.roomId)
             return
         }
+        clearConnectTimeout()
         _pendingPeer.value = ""
         room.open = false
         room.requested = false
         viewing = room.roomId
+        if (room.identity != null) {
+            when (sendJoin(room)) {
+                SocketSend.Failed -> {
+                    if (!_noticeError.value) fail("Chat connection is not open")
+                    return
+                }
+                SocketSend.Waiting -> note("Connecting…")
+                SocketSend.Ok -> Unit
+            }
+        }
         note("Waiting for ${room.peer} to accept")
         publish()
     }
@@ -585,15 +691,35 @@ internal object EnhancedSecureHub {
         return room
     }
 
-    private fun sendJoin(room: SecretRoom): Boolean {
-        val identity = room.identity ?: return false
-        return AirdSocket.send(
-            JSONObject()
-                .put("type", "enhanced_join")
-                .put("room_id", room.roomId)
-                .put("epk", publicJwk(identity))
-                .toString(),
-        )
+    private fun sendJoin(room: SecretRoom): SocketSend {
+        val identity = room.identity ?: return SocketSend.Failed
+        val epk = publicJwk(identity)
+        val signed = "${room.roomId}\n${identity.x}\n${identity.y}"
+        var sig = com.aird.chat.data.ChatE2E.signText(signed)
+        if (sig.isNullOrBlank()) {
+            val ctx = appContext
+            val user = com.aird.session.Session.username.value
+            if (ctx != null && user.isNotBlank()) {
+                kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) {
+                    try {
+                        com.aird.chat.data.ChatE2E.prepare(ctx, user)
+                    } catch (_: Exception) {
+                    }
+                }
+                sig = com.aird.chat.data.ChatE2E.signText(signed)
+            }
+        }
+        if (sig.isNullOrBlank()) {
+            fail("Encryption keys are not ready")
+            return SocketSend.Failed
+        }
+        val payload = JSONObject()
+            .put("type", "enhanced_join")
+            .put("room_id", room.roomId)
+            .put("epk", epk)
+            .put("sig", sig)
+            .toString()
+        return sendEnhanced(payload)
     }
 
     private fun wipe(roomId: String) {
@@ -685,14 +811,31 @@ internal object EnhancedSecureHub {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun EnhancedSecureScreen(onBack: () -> Unit) {
-    LaunchedEffect(Unit) { EnhancedSecureHub.ensureStarted() }
+fun EnhancedSecureScreen(initialPeer: String = "", onBack: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    LaunchedEffect(Unit) {
+        val user = com.aird.session.Session.username.value
+        if (user.isNotBlank()) {
+            com.aird.chat.data.ChatE2E.prepare(context, user)
+        }
+        EnhancedSecureHub.ensureStarted()
+    }
+    LaunchedEffect(initialPeer) {
+        val who = initialPeer.trim()
+        if (who.isEmpty()) return@LaunchedEffect
+        val open = EnhancedSecureHub.view.value
+        if (open != null && open.peer.equals(who, true)) return@LaunchedEffect
+        if (EnhancedSecureHub.pendingPeer.value.equals(who, true)) return@LaunchedEffect
+        EnhancedSecureHub.reveal()
+        EnhancedSecureHub.ensureStarted()
+        EnhancedSecureHub.start(who)
+    }
     val room by EnhancedSecureHub.view.collectAsState()
     val notice by EnhancedSecureHub.notice.collectAsState()
     val noticeError by EnhancedSecureHub.noticeError.collectAsState()
     val pendingPeer by EnhancedSecureHub.pendingPeer.collectAsState()
     val sealed by EnhancedSecureHub.sealed.collectAsState()
-    var peer by remember { mutableStateOf("") }
+    var peer by remember { mutableStateOf(initialPeer) }
     var draft by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
@@ -767,6 +910,11 @@ fun EnhancedSecureScreen(onBack: () -> Unit) {
                 )
             }
             when {
+                room == null && pendingPeer.isEmpty() && initialPeer.isNotBlank() -> Text(
+                    "Starting a secure chat with $initialPeer",
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.fillMaxWidth().padding(16.dp),
+                )
                 room == null && pendingPeer.isEmpty() -> Column(
                     Modifier.fillMaxWidth().padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),

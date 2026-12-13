@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -87,6 +88,7 @@ import com.aird.chat.data.CollabRepository
 import com.aird.chat.model.ListSummary
 import com.aird.session.AirdSocket
 import com.aird.session.Session
+import com.aird.ui.PasskeyRegisterDialog
 import com.aird.widget.WidgetStore
 import com.aird.widget.WidgetUpdater
 
@@ -101,6 +103,8 @@ fun SettingsScreen(onBack: () -> Unit) {
     var appearance by remember { mutableStateOf(false) }
     var keys by remember { mutableStateOf(false) }
     var confirmSignOut by remember { mutableStateOf(false) }
+    var registerPasskey by remember { mutableStateOf(false) }
+    var managePasskeys by remember { mutableStateOf(false) }
     var pickChecklist by remember { mutableStateOf(false) }
     var checklistTitle by remember { mutableStateOf(WidgetStore.checklistTitle(context)) }
     val scope = rememberCoroutineScope()
@@ -110,6 +114,7 @@ fun SettingsScreen(onBack: () -> Unit) {
     val privacy by PrivacyPrefs.settings.collectAsStateWithLifecycle()
     val server = remember { ServerStore.get(context).removePrefix("https://").removePrefix("http://").trimEnd('/') }
 
+    Box(Modifier.fillMaxSize()) {
     Scaffold(
         modifier = Modifier.nestedScroll(scroll.nestedScrollConnection),
         containerColor = MaterialTheme.colorScheme.surface,
@@ -319,6 +324,22 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }
                 Spacer(Modifier.height(Spacing.xl))
                 SegmentedGroup {
+                    if (me.isNotBlank()) {
+                        SettingRow(
+                            title = "Passkeys",
+                            subtitle = "Remove a passkey if this phone or another device is lost",
+                            icon = Icons.Rounded.Key,
+                            chevron = true,
+                            onClick = { managePasskeys = true },
+                        )
+                        SettingRow(
+                            title = "Register passkey",
+                            subtitle = "Use a passkey for faster sign-in on this device",
+                            icon = Icons.Rounded.Key,
+                            chevron = true,
+                            onClick = { registerPasskey = true },
+                        )
+                    }
                     SettingRow(
                         title = "Sign out",
                         icon = Icons.AutoMirrored.Rounded.Logout,
@@ -328,6 +349,15 @@ fun SettingsScreen(onBack: () -> Unit) {
                 }
             }
         }
+    }
+    if (managePasskeys && me.isNotBlank()) {
+        Surface(Modifier.fillMaxSize()) {
+            PasskeysScreen(onBack = { managePasskeys = false })
+        }
+    }
+    if (registerPasskey && me.isNotBlank()) {
+        PasskeyRegisterDialog(username = me, onDismiss = { registerPasskey = false })
+    }
     }
 
     if (pickChecklist) {

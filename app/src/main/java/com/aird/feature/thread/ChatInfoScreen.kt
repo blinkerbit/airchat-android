@@ -1,8 +1,10 @@
 package com.aird.feature.thread
 
 import android.app.Application
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,6 +19,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ExitToApp
 import androidx.compose.material.icons.rounded.Call
@@ -29,8 +32,8 @@ import androidx.compose.material.icons.rounded.NotificationsOff
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PersonAdd
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Videocam
-import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalIconButton
@@ -145,6 +148,7 @@ fun ChatInfoScreen(id: String, onBack: () -> Unit) {
                             haptics.toggle(!pinned)
                             ChatPrefsStore.setPinned(id, !pinned)
                         }
+                        InfoMark(Icons.Rounded.Shield, "Encrypted")
                     }
                     Spacer(Modifier.height(Spacing.xl))
                 }
@@ -161,24 +165,20 @@ fun ChatInfoScreen(id: String, onBack: () -> Unit) {
                     )
                 }
             }
-            item(key = "privacy") {
-                SegmentedGroup {
-                    SettingRow(
-                        title = "End-to-end encrypted",
-                        subtitle = "Messages and calls are sealed on your devices. The server only relays ciphertext.",
-                        icon = Icons.Rounded.VerifiedUser,
-                    )
-                    if (!header.group && header.peer.isNotBlank()) {
+            if (!header.group && header.secureWith().isNotBlank()) {
+                item(key = "privacy") {
+                    SegmentedGroup {
                         SettingRow(
                             title = "Enhanced secure chat",
-                            subtitle = "Start an ephemeral session that is never stored",
+                            subtitle = "Start an ephemeral session with ${header.secureWith()}",
                             icon = Icons.Rounded.Lock,
                             chevron = true,
                             onClick = {
+                                val who = header.secureWith()
                                 EnhancedSecureHub.reveal()
                                 EnhancedSecureHub.ensureStarted()
-                                EnhancedSecureHub.start(header.peer)
-                                navigator.openSecure()
+                                EnhancedSecureHub.start(who)
+                                navigator.openSecure(who)
                             },
                         )
                     }
@@ -298,6 +298,23 @@ fun ChatInfoScreen(id: String, onBack: () -> Unit) {
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
         )
+    }
+}
+
+@Composable
+private fun InfoMark(icon: ImageVector, label: String) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(72.dp)) {
+        Box(
+            Modifier
+                .size(56.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .background(MaterialTheme.colorScheme.secondaryContainer),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(icon, contentDescription = "End-to-end encrypted", tint = MaterialTheme.colorScheme.onSecondaryContainer)
+        }
+        Spacer(Modifier.height(Spacing.xs))
+        Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

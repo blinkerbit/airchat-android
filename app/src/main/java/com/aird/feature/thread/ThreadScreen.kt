@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
@@ -40,11 +41,14 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -70,7 +74,9 @@ import com.aird.chat.model.Conversation
 import com.aird.chat.ui.ChatAppearanceSheet
 import com.aird.chat.ui.ChatViewModel
 import com.aird.chat.ui.EnhancedSecureHub
+import com.aird.chat.ui.LocalChatAccent
 import com.aird.chat.ui.Thread
+import com.aird.chat.ui.storedAccentColor
 import com.aird.chat.ui.parseWallpaperBrush
 import com.aird.chat.ui.wallpaperPhotoUri
 import com.aird.chat.data.ChatRepository
@@ -94,7 +100,9 @@ fun ThreadScreen(id: String, pane: Boolean, onBack: () -> Unit) {
     val header by vm.header.collectAsStateWithLifecycle()
     val ready by vm.ready.collectAsStateWithLifecycle()
     val conversations by ChatRepository.conversations.collectAsStateWithLifecycle()
+    val sendError by ChatRepository.error.collectAsStateWithLifecycle()
     val reduced = LocalReducedMotion.current
+    val snackbar = remember { SnackbarHostState() }
     var searching by rememberSaveable(id) { mutableStateOf(false) }
     var query by rememberSaveable(id) { mutableStateOf("") }
 
@@ -106,6 +114,9 @@ fun ThreadScreen(id: String, pane: Boolean, onBack: () -> Unit) {
     val photoUri = remember(wallpaper) { wallpaperPhotoUri(wallpaper) }
 
     LaunchedEffect(id) { vm.ensureOpen() }
+    LaunchedEffect(sendError) {
+        if (sendError.isNotBlank()) snackbar.showSnackbar(sendError)
+    }
     BackHandler(enabled = searching) {
         searching = false
         query = ""
@@ -162,10 +173,13 @@ fun ThreadScreen(id: String, pane: Boolean, onBack: () -> Unit) {
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 if (ready) {
                     val conversation = conversations.firstOrNull { it.id == id } ?: Conversation(id, header.name, header.peer, "", 0, "")
-                    Thread(model, conversation, query)
+                    CompositionLocalProvider(LocalChatAccent provides storedAccentColor(chatPrefs[id]?.accent)) {
+                        Thread(model, conversation, query)
+                    }
                 }
             }
         }
+        SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 72.dp))
     }
     if (appearance) {
         ChatAppearanceSheet(conversationId = id, onDismiss = { appearance = false })
@@ -196,6 +210,7 @@ private fun ThreadTopBar(
         title = {
             Row(
                 Modifier
+                    .widthIn(max = 220.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .clickable { navigator.openChatInfo(header.id) }
                     .padding(vertical = Spacing.xs, horizontal = Spacing.xs),
@@ -238,16 +253,17 @@ private fun ThreadTopBar(
             }
         },
         actions = {
-            if (header.request.isEmpty()) {
+            val canCall = header.request != "incoming"
+            if (canCall) {
                 val call = rememberCallLauncher(header.id, header.name)
                 BounceIconButton(onClick = {
                     haptics.tick()
                     call(true)
-                }) { Icon(Icons.Rounded.Videocam, contentDescription = "Video call") }
+                }) { Icon(Icons.Rounded.Videocam, contentDescription = "Video call", tint = colors.primary) }
                 BounceIconButton(onClick = {
                     haptics.tick()
                     call(false)
-                }) { Icon(Icons.Rounded.Call, contentDescription = "Voice call") }
+                }) { Icon(Icons.Rounded.Call, contentDescription = "Voice call", tint = colors.primary) }
             }
             Box {
                 BounceIconButton(onClick = {
@@ -255,6 +271,25 @@ private fun ThreadTopBar(
                     menu = true
                 }) { Icon(Icons.Rounded.MoreVert, contentDescription = "More options") }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = RoundedCornerShape(16.dp)) {
+                    if (header.request != "incoming") {
+                        val call = rememberCallLauncher(header.id, header.name)
+                        DropdownMenuItem(
+                            text = { Text("Video call") },
+                            leadingIcon = { Icon(Icons.Rounded.Videocam, null) },
+                            onClick = {
+                                menu = false
+                                call(true)
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Voice call") },
+                            leadingIcon = { Icon(Icons.Rounded.Call, null) },
+                            onClick = {
+                                menu = false
+                                call(false)
+                            },
+                        )
+                    }
                     DropdownMenuItem(
                         text = { Text("Search") },
                         leadingIcon = { Icon(Icons.Rounded.Search, null) },
@@ -304,16 +339,17 @@ private fun ThreadTopBar(
                             ConversationPrefs.setSoundEnabled(context, header.id, sound)
                         },
                     )
-                    if (!header.group && header.peer.isNotBlank()) {
+                    if (!header.group && header.secureWith().isNotBlank()) {
                         DropdownMenuItem(
                             text = { Text("Enhanced secure chat") },
                             leadingIcon = { Icon(Icons.Rounded.Lock, null) },
                             onClick = {
                                 menu = false
+                                val who = header.secureWith()
                                 EnhancedSecureHub.reveal()
                                 EnhancedSecureHub.ensureStarted()
-                                EnhancedSecureHub.start(header.peer)
-                                navigator.openSecure()
+                                EnhancedSecureHub.start(who)
+                                navigator.openSecure(who)
                             },
                         )
                     }

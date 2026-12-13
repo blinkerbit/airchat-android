@@ -23,7 +23,7 @@ import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
-enum class ChatFilter(val label: String) { All("All"), Unread("Unread"), Groups("Groups"), Requests("Requests") }
+enum class ChatFilter(val label: String) { All("All"), Unread("Unread"), Groups("Groups"), Requests("Invites") }
 
 enum class PreviewTone { Normal, Typing, Draft, Request }
 
@@ -87,7 +87,7 @@ class ChatsViewModel(application: Application) : AndroidViewModel(application) {
                 ChatFilter.All -> true
                 ChatFilter.Unread -> row.unread > 0
                 ChatFilter.Groups -> row.group
-                ChatFilter.Requests -> row.request.isNotEmpty()
+                ChatFilter.Requests -> row.request == "incoming"
             }
             passes && (needle.isEmpty() || row.name.contains(needle, true) || row.peer.contains(needle, true) || row.preview.contains(needle, true))
         }
@@ -102,7 +102,7 @@ class ChatsViewModel(application: Application) : AndroidViewModel(application) {
             query = q,
             total = all.size,
             unreadChats = all.count { it.unread > 0 },
-            requests = all.count { it.request.isNotEmpty() },
+            requests = all.count { it.request == "incoming" },
             groups = all.count { it.group },
         )
     }

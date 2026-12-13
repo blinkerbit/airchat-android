@@ -14,6 +14,7 @@ workManager = "2.10.0"
 splashscreen = "1.2.0"
 profileinstaller = "1.4.1"
 credentials = "1.6.0"
+webkit = "1.18.0"
 glance = "1.2.0"
 coil = "2.7.0"
 retrofit = "3.0.0"
@@ -67,6 +68,7 @@ androidx-room-testing = { group = "androidx.room", name = "room-testing", versio
 androidx-profileinstaller = { group = "androidx.profileinstaller", name = "profileinstaller", version.ref = "profileinstaller" }
 androidx-credentials = { group = "androidx.credentials", name = "credentials", version.ref = "credentials" }
 androidx-credentials-play-services = { group = "androidx.credentials", name = "credentials-play-services-auth", version.ref = "credentials" }
+androidx-webkit = { group = "androidx.webkit", name = "webkit", version.ref = "webkit" }
 androidx-glance-appwidget = { group = "androidx.glance", name = "glance-appwidget", version.ref = "glance" }
 androidx-glance-material3 = { group = "androidx.glance", name = "glance-material3", version.ref = "glance" }
 androidx-emoji2 = { group = "androidx.emoji2", name = "emoji2", version.ref = "emoji2" }

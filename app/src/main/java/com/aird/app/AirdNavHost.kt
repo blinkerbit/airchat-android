@@ -121,7 +121,10 @@ fun AirdNavHost() {
                     composable<SettingsRoute> { Route { SettingsScreen(onBack = navigator::back) } }
                     composable<SharedWithMeRoute> { Route { SharedWithMeScreen(onBack = navigator::back) } }
                     composable<PollsRoute> { Route { AirdPollsScreen(onBack = navigator::back) } }
-                    composable<SecureRoute> { Route { SecureHost(onBack = navigator::back) } }
+                    composable<SecureRoute> { entry ->
+                        val peer = entry.toRoute<SecureRoute>().peer
+                        Route { SecureHost(peer = peer, onBack = navigator::back) }
+                    }
                     composable<StarredRoute> { Route { StarredScreen(onBack = navigator::back) } }
                     composable<SessionsRoute> { Route { SessionsScreen(onBack = navigator::back) } }
                     composable<ShareLinksRoute> { Route { ShareLinksScreen(onBack = navigator::back) } }
@@ -152,7 +155,7 @@ private fun AnimatedContentScope.Route(content: @Composable () -> Unit) {
 }
 
 @Composable
-private fun SecureHost(onBack: () -> Unit) {
+private fun SecureHost(peer: String, onBack: () -> Unit) {
     val close by EnhancedSecureHub.closeWindow.collectAsStateWithLifecycle()
     val opened = remember { close }
     fun leave() {
@@ -165,7 +168,7 @@ private fun SecureHost(onBack: () -> Unit) {
     }
     LaunchedEffect(close) { if (close != opened) onBack() }
     BackHandler { leave() }
-    EnhancedSecureScreen(onBack = ::leave)
+    EnhancedSecureScreen(initialPeer = peer, onBack = ::leave)
 }
 
 private fun NavBackStackEntry.threadId(): String? = when {
@@ -200,7 +203,12 @@ private class NavActions(
     override fun openSettings() = push(SettingsRoute)
     override fun openSharedWithMe() = push(SharedWithMeRoute)
     override fun openPolls() = push(PollsRoute)
-    override fun openSecure() = push(SecureRoute)
+    override fun openSecure(peer: String) {
+        if (nav.currentBackStackEntry?.destination?.hasRoute<SecureRoute>() == true) {
+            nav.popBackStack()
+        }
+        nav.navigate(SecureRoute(peer))
+    }
     override fun openStarred() = push(StarredRoute)
     override fun openSessions() = push(SessionsRoute)
     override fun openStorage(path: String) = push(StorageRoute(path))

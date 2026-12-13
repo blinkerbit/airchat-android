@@ -143,7 +143,12 @@ fun ChatAppearanceSheet(
                 onValueChangeFinished = { ChatPrefsStore.setWallpaper(conversationId, wallpaper, dim) },
                 valueRange = 0f..0.85f,
             )
-            Text("Accent", style = MaterialTheme.typography.labelLarge)
+            Text("Your bubbles", style = MaterialTheme.typography.labelLarge)
+            Text(
+                "Colors the messages you send in this chat.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
             Row(Modifier.fillMaxWidth().padding(vertical = Spacing.sm), horizontalArrangement = Arrangement.spacedBy(Spacing.sm)) {
                 accents.forEach { color ->
                     val value = color.toArgb().toLong() and 0xFFFFFFFFL

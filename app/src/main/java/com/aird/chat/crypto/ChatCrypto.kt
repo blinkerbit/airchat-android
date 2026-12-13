@@ -142,6 +142,32 @@ object ChatCrypto {
         return cipher.doFinal(data)
     }
 
+    fun signText(identity: Identity, text: String): String {
+        val signer = java.security.Signature.getInstance("SHA256withECDSA")
+        signer.initSign(privateKey(identity.d))
+        signer.update(text.toByteArray(Charsets.UTF_8))
+        return b64(derToP1363(signer.sign()))
+    }
+
+    private fun derToP1363(der: ByteArray): ByteArray {
+        var index = 2
+        if (der.size > 1 && der[1].toInt() and 0x80 != 0) {
+            val extra = der[1].toInt() and 0x7F
+            index = 2 + extra
+        }
+        check(der[index] == 0x02.toByte())
+        val rLen = der[index + 1].toInt() and 0xFF
+        val r = der.copyOfRange(index + 2, index + 2 + rLen)
+        index += 2 + rLen
+        check(der[index] == 0x02.toByte())
+        val sLen = der[index + 1].toInt() and 0xFF
+        val s = der.copyOfRange(index + 2, index + 2 + sLen)
+        val out = ByteArray(64)
+        fixed32(r).copyInto(out, 0)
+        fixed32(s).copyInto(out, 32)
+        return out
+    }
+
     private fun privateKey(d: String): PrivateKey {
         val secret = BigInteger(1, unb64(d))
         return KeyFactory.getInstance("EC").generatePrivate(ECPrivateKeySpec(secret, ecParams()))

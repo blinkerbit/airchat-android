@@ -144,15 +144,19 @@ class AirdConnectionService : Service() {
     private fun presentIncoming(alert: Boolean) {
         val call = CallController.snapshot.value
         if (call.phase != CallPhase.Incoming) return
-        getSystemService(NotificationManager::class.java).cancel(INCOMING_FALLBACK_ID)
-        val styled = incomingNotification(call, callStyle = alert && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S, alert = alert)
-        if (tryStart(styled, remoteOnly = true, includeCall = true)) return
-        val plain = incomingNotification(call, callStyle = false, alert = alert)
-        if (tryStart(plain, remoteOnly = true, includeCall = true)) return
-        if (tryStart(plain, remoteOnly = true, includeCall = false)) return
+        val manager = getSystemService(NotificationManager::class.java)
+        // A new id. Updating the silent "Connected" foreground notification does not ring or heads-up.
+        val loud = incomingNotification(
+            call,
+            callStyle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+            fullScreen = alert,
+        )
         try {
-            getSystemService(NotificationManager::class.java).notify(INCOMING_FALLBACK_ID, plain)
+            manager.notify(INCOMING_ALERT_ID, loud)
         } catch (_: RuntimeException) {
+        }
+        if (!tryStart(listening(), remoteOnly = true, includeCall = true)) {
+            tryStart(listening(), remoteOnly = true, includeCall = false)
         }
     }
 
@@ -216,7 +220,7 @@ class AirdConnectionService : Service() {
     private fun presentIdle() {
         val manager = getSystemService(NotificationManager::class.java)
         try {
-            manager.cancel(INCOMING_FALLBACK_ID)
+            manager.cancel(INCOMING_ALERT_ID)
         } catch (_: RuntimeException) {
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
@@ -286,7 +290,7 @@ class AirdConnectionService : Service() {
             .build()
     }
 
-    private fun incomingNotification(call: CallSnapshot, callStyle: Boolean, alert: Boolean): Notification {
+    private fun incomingNotification(call: CallSnapshot, callStyle: Boolean, fullScreen: Boolean): Notification {
         val accept = acceptCall(call)
         val decline = callAction(
             IncomingCallReceiver.ACTION_DECLINE,
@@ -307,25 +311,28 @@ class AirdConnectionService : Service() {
         val title = if (video) "Incoming video call" else "Incoming voice call"
         val detail = if (video) "Camera stays off until you turn it on" else "Voice call"
         val person = Person.Builder().setName(caller).setImportant(true).build()
-        val builder = NotificationCompat.Builder(this, if (alert) CALL_CHANNEL_ID else SERVICE_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CALL_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_call)
             .setContentTitle(title)
             .setContentText(caller)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(if (alert) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(open)
             .addPerson(person)
             .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-        if (alert) builder.setFullScreenIntent(open, true) else builder.setSilent(true)
-        if (alert && callStyle && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val manager = getSystemService(NotificationManager::class.java)
+        val allowFullScreen = fullScreen && (Build.VERSION.SDK_INT < 34 || manager.canUseFullScreenIntent())
+        if (allowFullScreen) builder.setFullScreenIntent(open, true)
+        if (callStyle && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setStyle(
                 NotificationCompat.CallStyle.forIncomingCall(person, decline, accept)
                     .setVerificationText(detail),
             )
         } else {
-            if (alert) builder.setVibrate(longArrayOf(0, 400, 200, 400))
+            builder.setVibrate(longArrayOf(0, 400, 200, 400))
             builder.addAction(android.R.drawable.ic_menu_call, "Accept", accept)
             builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", decline)
         }
@@ -358,7 +365,7 @@ class AirdConnectionService : Service() {
 
     companion object {
         const val CHANNEL_ID = "aird_chat_messages_v3"
-        const val CALL_CHANNEL_ID = "aird_chat_calls_v3"
+        const val CALL_CHANNEL_ID = "aird_chat_calls_v4"
         const val SERVICE_CHANNEL_ID = "aird_chat_connection"
         private const val EXTRA_MODE = "mode"
         private const val EXTRA_PEER = "peer"
@@ -368,7 +375,7 @@ class AirdConnectionService : Service() {
         private const val EXTRA_CALL_ID = "call_id"
         private const val EXTRA_MODE_KIND = "mode_kind"
         private const val NOTIFICATION_ID = 42
-        private const val INCOMING_FALLBACK_ID = 43
+        private const val INCOMING_ALERT_ID = 43
         private var hooked = false
 
         @Volatile
@@ -395,6 +402,7 @@ class AirdConnectionService : Service() {
                 )
             }
 
+            manager.deleteNotificationChannel("aird_chat_calls_v3")
             if (manager.getNotificationChannel(CALL_CHANNEL_ID) == null) {
                 val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 val callAudioAttr = AudioAttributes.Builder()
@@ -465,7 +473,7 @@ class AirdConnectionService : Service() {
         }
 
         fun dismissIncoming(context: Context) {
-            context.applicationContext.getSystemService(NotificationManager::class.java).cancel(INCOMING_FALLBACK_ID)
+            context.applicationContext.getSystemService(NotificationManager::class.java).cancel(INCOMING_ALERT_ID)
         }
 
         fun showInCall(context: Context, peer: String, video: Boolean, camera: Boolean = video) {

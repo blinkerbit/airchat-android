@@ -89,3 +89,6 @@ class ThreadViewModel(
         )
     }
 }
+
+/** Username for this direct chat. Display name is only a fallback. */
+fun ThreadHeader.secureWith(): String = if (group) "" else peer.ifBlank { name }.trim()

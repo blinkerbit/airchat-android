@@ -9,7 +9,7 @@ import org.json.JSONObject
 
 object ChatE2E {
     private val lock = Mutex()
-    private var identity: ChatCrypto.Identity? = null
+    @Volatile private var identity: ChatCrypto.Identity? = null
     private var username: String = ""
     private val keys = mutableMapOf<String, ByteArray>()
     @Volatile private var generation = 0
@@ -30,6 +30,23 @@ object ChatE2E {
         if (user.isNotBlank()) username = user
         if (identity != null) return@withLock
         if (username.isBlank()) return@withLock
+
+        val prefs = context.applicationContext.getSharedPreferences("aird_e2e_identity", Context.MODE_PRIVATE)
+        val localJson = prefs.getString("identity_$username", null)
+        if (!localJson.isNullOrBlank()) {
+            try {
+                val bundle = JSONObject(localJson)
+                val loaded = readIdentity(bundle)
+                if (loaded != null) {
+                    if (gen != generation) return@withLock
+                    identity = loaded
+                    AirdHttp.send(context, "/api/chat/e2e/keys", "PUT", JSONObject().put("public_jwk", JSONObject(loaded.publicJson())))
+                    return@withLock
+                }
+            } catch (_: Exception) {
+            }
+        }
+
         val response = try {
             AirdHttp.get(context, "/api/chat/e2e/identity")
         } catch (_: Exception) {
@@ -37,10 +54,18 @@ object ChatE2E {
         }
         if (!response.ok || gen != generation) return@withLock
         val root = response.json()
-        if (root.has("backup") && !root.isNull("backup")) {
-            val loaded = root.optJSONObject("backup")?.let { readIdentity(it) } ?: return@withLock
+        val serverLoaded = if (root.has("backup") && !root.isNull("backup")) {
+            root.optJSONObject("backup")?.let { readIdentity(it) }
+        } else {
+            null
+        }
+
+        if (serverLoaded != null) {
             if (gen != generation) return@withLock
-            identity = loaded
+            identity = serverLoaded
+            root.optJSONObject("backup")?.let { bundle ->
+                prefs.edit().putString("identity_$username", bundle.toString()).apply()
+            }
         } else {
             val fresh = ChatCrypto.generateIdentity()
             val bundle = JSONObject()
@@ -50,6 +75,7 @@ object ChatE2E {
                 .put("publicJwk", JSONObject(fresh.publicJson()))
                 .put("privateJwk", JSONObject(fresh.privateJson()))
                 .put("kid", fresh.kid())
+            prefs.edit().putString("identity_$username", bundle.toString()).apply()
             val saved = AirdHttp.send(context, "/api/chat/e2e/identity", "PUT", JSONObject().put("backup", bundle))
             if (!saved.ok || gen != generation) return@withLock
             identity = fresh
@@ -102,12 +128,12 @@ object ChatE2E {
             keys[convId] = it
             return@withLock it
         }
-        val me = identity ?: return@withLock null
+        val me = identity
         val wraps = state.optJSONObject("wraps") ?: JSONObject()
         val pubs = state.optJSONObject("keys") ?: JSONObject()
         val mine = wrapFor(wraps, username)
         var raw: ByteArray? = null
-        if (mine != null) {
+        if (mine != null && me != null) {
             val epk = mine.optJSONObject("epk")
             raw = try {
                 ChatCrypto.unwrap(
@@ -153,9 +179,9 @@ object ChatE2E {
             )
             changed = true
         }
-        // A key nobody can unwrap is worse than no key.
+        // Peers may not have published keys yet. Store conv_key anyway so a new
+        // group can send immediately; later members unwrap through that key.
         val encoded = ChatCrypto.encodeKey(raw)
-        if (minted && next.length() == 0) return@withLock null
         val publishKey = minted || serverKey != encoded
         if (changed || publishKey) {
             val body = JSONObject()
@@ -182,6 +208,15 @@ object ChatE2E {
             if (name.equals(user, true)) return wraps.optJSONObject(name)
         }
         return null
+    }
+
+    fun signText(text: String): String? {
+        val me = identity ?: return null
+        return try {
+            ChatCrypto.signText(me, text)
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun currentUsername(): String = username
@@ -246,6 +281,11 @@ object ChatE2E {
                 val err = saved.json().optString("error").ifBlank { "Could not import key" }
                 return Result.failure(IllegalStateException(err))
             }
+            context.applicationContext
+                .getSharedPreferences("aird_e2e_identity", Context.MODE_PRIVATE)
+                .edit()
+                .putString("identity_$owner", bundle.toString())
+                .apply()
             identity = loaded
             username = owner
             keys.clear()

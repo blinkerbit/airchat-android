@@ -20,6 +20,7 @@ object Session {
     val username: StateFlow<String> = _username
 
     private const val PREFS = "aird_session"
+    private const val LOGIN_PREFS = "aird_login"
 
     /**
      * Signs in from the last confirmed session so the app opens instantly and works offline.
@@ -71,6 +72,7 @@ object Session {
             .putString("user", name)
             .putString("server", ServerStore.get(context))
             .apply()
+        rememberUsername(context, name)
         return true
     }
 
@@ -90,6 +92,17 @@ object Session {
             .putString("user", name)
             .putString("server", ServerStore.get(context))
             .apply()
+        rememberUsername(context, name)
+    }
+
+    /** Last account on this phone. Kept after sign-out so a passkey can be offered. */
+    fun lastUsername(context: Context): String =
+        context.getSharedPreferences(LOGIN_PREFS, Context.MODE_PRIVATE).getString("user", "").orEmpty()
+
+    private fun rememberUsername(context: Context, username: String) {
+        val name = username.trim()
+        if (name.isEmpty()) return
+        context.getSharedPreferences(LOGIN_PREFS, Context.MODE_PRIVATE).edit().putString("user", name).apply()
     }
 
     fun signOut(context: Context) {

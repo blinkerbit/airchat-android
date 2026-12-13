@@ -2,7 +2,6 @@ package com.aird.feature.thread
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.os.Build
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
@@ -38,8 +37,6 @@ fun rememberCallLauncher(conversationId: String, peer: String): (video: Boolean)
             val needs = buildList {
                 add(Manifest.permission.RECORD_AUDIO)
                 if (video) add(Manifest.permission.CAMERA)
-                if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-                if (Build.VERSION.SDK_INT >= 31) add(Manifest.permission.BLUETOOTH_CONNECT)
             }.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
             if (needs.isEmpty()) CallController.start(context, id, name, mode) else launcher.launch(needs.toTypedArray())
         }

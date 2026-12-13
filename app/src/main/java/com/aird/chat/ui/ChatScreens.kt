@@ -888,15 +888,19 @@ internal fun CallButtons(conversationId: String, peer: String) {
     val context = LocalContext.current
     var pendingMode by remember { mutableStateOf("audio") }
     val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { granted ->
-        if (granted.values.all { it }) CallController.start(context, conversationId, peer, pendingMode)
+        val mic = granted[Manifest.permission.RECORD_AUDIO] != false &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        val cameraOk = pendingMode != "video" || (
+            granted[Manifest.permission.CAMERA] != false &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+            )
+        if (mic && cameraOk) CallController.start(context, conversationId, peer, pendingMode)
     }
     fun place(mode: String) {
         pendingMode = mode
         val needs = buildList {
             add(Manifest.permission.RECORD_AUDIO)
             if (mode == "video") add(Manifest.permission.CAMERA)
-            if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
-            if (Build.VERSION.SDK_INT >= 31) add(Manifest.permission.BLUETOOTH_CONNECT)
         }.filter { ContextCompat.checkSelfPermission(context, it) != PackageManager.PERMISSION_GRANTED }
         if (needs.isEmpty()) CallController.start(context, conversationId, peer, mode)
         else launcher.launch(needs.toTypedArray())

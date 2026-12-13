@@ -7,10 +7,13 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.net.ConnectivityManager
 import android.net.Network
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Log
 import android.webkit.CookieManager
 import com.aird.ServerStore
 import com.aird.security.HostPolicy
@@ -48,6 +51,7 @@ object AirdSocket {
 
     @Volatile private var socket: WebSocket? = null
     @Volatile private var open = false
+    @Volatile private var connectStartTime = 0L
     private var generation = 0
     private var running = false
     private var attempts = 0
@@ -56,6 +60,10 @@ object AirdSocket {
     private var screenReceiver: BroadcastReceiver? = null
     private var lastNetwork: Network? = null
     private var appContext: Context? = null
+    private val outboundQueue = ArrayDeque<String>()
+    private val queueLock = Any()
+
+    enum class SendOutcome { Delivered, Queued, Offline }
 
     private val _failed = MutableStateFlow(false)
     val failed: StateFlow<Boolean> = _failed
@@ -96,24 +104,34 @@ object AirdSocket {
         val app = context.applicationContext
         appContext = app
         running = true
-        attempts = 0
-        lastAuthClose = false
-        setFailed(false)
         registerNetworkCallback(app)
         registerScreenReceiver(app)
-        handler.post { if (socket == null) connect(app) }
+        handler.post {
+            if (open) return@post
+            val now = SystemClock.uptimeMillis()
+            if (socket != null && (now - connectStartTime < 15_000L)) return@post
+            attempts = 0
+            lastAuthClose = false
+            setFailed(false)
+            connect(app)
+        }
     }
 
-    /** Reconnect only when no socket is open or being opened. */
+    /** Reconnect when the chat socket is not open. */
     fun ensureConnected() {
         val app = appContext ?: return
         if (!running) return
         handler.post {
-            if (socket != null && (open || !_failed.value)) return@post
+            if (open) return@post
+            val now = SystemClock.uptimeMillis()
+            if (socket != null && (now - connectStartTime < 15_000L)) return@post
             attempts = 0
             lastAuthClose = false
             setFailed(false)
-            if (socket == null) connect(app)
+            handler.removeCallbacks(reconnect)
+            socket?.cancel()
+            socket = null
+            connect(app)
         }
     }
 
@@ -121,6 +139,7 @@ object AirdSocket {
         running = false
         generation += 1
         open = false
+        connectStartTime = 0L
         attempts = 0
         lastAuthClose = false
         setFailed(false)
@@ -131,10 +150,51 @@ object AirdSocket {
         }
         socket?.cancel()
         socket = null
+        synchronized(queueLock) { outboundQueue.clear() }
         publishLink()
     }
 
     fun send(payload: String): Boolean = open && socket?.send(payload) == true
+
+    fun sendWhenReady(payload: String, starter: Context? = null): SendOutcome {
+        if (open && socket?.send(payload) == true) return SendOutcome.Delivered
+        starter?.let { start(it.applicationContext) }
+        val app = appContext
+        if (app == null || !running) return SendOutcome.Offline
+        ensureConnected()
+        synchronized(queueLock) {
+            outboundQueue.addLast(payload)
+        }
+        return SendOutcome.Queued
+    }
+
+    private fun flushOutbound() {
+        val ws = socket
+        if (!open || ws == null) return
+        while (true) {
+            val next = synchronized(queueLock) {
+                outboundQueue.removeFirstOrNull()
+            } ?: break
+            if (!ws.send(next)) {
+                synchronized(queueLock) {
+                    outboundQueue.addFirst(next)
+                }
+                break
+            }
+        }
+    }
+
+    private fun wsOrigin(server: String): String {
+        val uri = Uri.parse(server.trim())
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        val host = uri.host.orEmpty()
+        if (scheme.isEmpty() || host.isEmpty()) return server.trim()
+        val port = uri.port
+        val omitPort = port <= 0 ||
+            (scheme == "https" && port == 443) ||
+            (scheme == "http" && port == 80)
+        return if (!omitPort) "$scheme://$host:$port" else "$scheme://$host"
+    }
 
     private fun connect(context: Context) {
         if (!running) return
@@ -148,7 +208,7 @@ object AirdSocket {
         val available = if (screenAvailable(context)) "1" else "0"
         val ws = server.replace("https://", "wss://").replace("http://", "ws://") +
             "/ws/chat?available=$available"
-        val requestBuilder = Request.Builder().url(ws).header("Origin", server)
+        val requestBuilder = Request.Builder().url(ws).header("Origin", wsOrigin(server))
         AirdHttp.attachWebViewCookies(requestBuilder, context, server)
         val request = requestBuilder.build()
         generation += 1
@@ -157,24 +217,30 @@ object AirdSocket {
         open = false
         socket = null
         old?.cancel()
+        connectStartTime = SystemClock.uptimeMillis()
         publishLink()
+        Log.d("AirdSocket", "Connecting WebSocket to $ws (gen=$mine, attempt=$attempts)")
         socket = client.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
                 if (mine != generation) {
                     webSocket.cancel()
                     return
                 }
+                connectStartTime = 0L
                 open = true
                 attempts = 0
                 lastAuthClose = false
                 setFailed(false)
+                Log.d("AirdSocket", "WebSocket connected (gen=$mine)")
                 announceAvailable()
+                flushOutbound()
                 handler.post {
                     if (mine != generation) return@post
                     openListeners.forEach { listener ->
                         try {
                             listener()
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            Log.w("AirdSocket", "Error in openListener", e)
                         }
                     }
                 }
@@ -187,21 +253,27 @@ object AirdSocket {
                     listeners.forEach { listener ->
                         try {
                             listener(text)
-                        } catch (_: Exception) {
+                        } catch (e: Exception) {
+                            Log.w("AirdSocket", "Error in message listener", e)
                         }
                     }
                 }
             }
 
             override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
+                Log.d("AirdSocket", "WebSocket closing: code=$code reason=$reason")
                 webSocket.close(code, reason)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                Log.d("AirdSocket", "WebSocket closed: code=$code reason=$reason")
+                connectStartTime = 0L
                 lost(context, mine, authClose(code, reason))
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                Log.w("AirdSocket", "WebSocket failure: ${t.message} (response=${response?.code})", t)
+                connectStartTime = 0L
                 lost(context, mine, auth = false)
             }
         })

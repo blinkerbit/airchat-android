@@ -2,18 +2,22 @@ package com.aird.call
 
 import android.Manifest
 import android.app.ActivityOptions
+import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.media.ToneGenerator
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
+import android.os.PowerManager
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.aird.AirdConnectionService
@@ -116,6 +120,9 @@ object CallController {
     private var localWatch: Job? = null
     private var remoteDrop: Job? = null
     private var ringer: Ringtone? = null
+    private var ringback: ToneGenerator? = null
+    private var ringAudio: AudioManager? = null
+    private var ringFocus: AudioFocusRequest? = null
     private var generation = 0
     private var mediaUrl = ""
     private var mediaToken = ""
@@ -196,8 +203,8 @@ object CallController {
                     if (mode == "video") "Incoming video call" else "Incoming voice call",
                 )
                 ring(context)
-                val inApp = AppForeground.resumed()
-                if (!inApp) launchIncomingCallActivity(context)
+                val alert = shouldAlert(context)
+                if (alert) launchIncomingCallActivity(context)
                 try {
                     AirdTelecom.reportIncoming(context, peerName, mode == "video")
                 } catch (_: Exception) {
@@ -209,9 +216,14 @@ object CallController {
                         callId = callId,
                         peer = peerName,
                         mode = mode,
-                        alert = !inApp,
+                        alert = alert,
                     )
                 } catch (_: Exception) {
+                }
+                scope.launch {
+                    delay(400)
+                    val now = _snapshot.value
+                    if (now.phase == CallPhase.Incoming && (callId.isEmpty() || now.callId == callId)) ring(context)
                 }
                 watchInvite(context, conv, callId)
             }
@@ -290,25 +302,39 @@ object CallController {
      */
     private fun watchInvite(context: Context, conv: String, callId: String) {
         scope.launch {
-            try {
-                val response = AirdHttp.get(context, "/api/chat/call-ring")
-                if (response.ok) {
-                    val ring = response.json().optJSONObject("ring")
-                    val ringId = ring?.optString("call_id").orEmpty()
-                    val live = ring != null &&
-                        ring.optString("conversation_id") == conv &&
-                        (callId.isEmpty() || ringId.isEmpty() || ringId == callId)
-                    if (!live) {
-                        dropIfDead(context, conv, callId)
-                        return@launch
-                    }
+            // One empty poll can race the ring row. Confirm before cutting the ringtone.
+            if (!ringStillLive(context, conv, callId)) {
+                delay(1_500)
+                if (!ringStillLive(context, conv, callId)) {
+                    dropIfDead(context, conv, callId)
+                    return@launch
                 }
-            } catch (err: Exception) {
-                if (err is kotlinx.coroutines.CancellationException) throw err
             }
             delay(RING_WINDOW_MS)
             dropIfDead(context, conv, callId)
         }
+    }
+
+    private suspend fun ringStillLive(context: Context, conv: String, callId: String): Boolean {
+        return try {
+            val response = AirdHttp.get(context, "/api/chat/call-ring")
+            if (!response.ok) return true
+            val ring = response.json().optJSONObject("ring") ?: return false
+            val ringId = ring.optString("call_id")
+            ring.optString("conversation_id") == conv &&
+                (callId.isEmpty() || ringId.isEmpty() || ringId == callId)
+        } catch (err: Exception) {
+            if (err is kotlinx.coroutines.CancellationException) throw err
+            true
+        }
+    }
+
+    private fun shouldAlert(context: Context): Boolean {
+        val power = context.getSystemService(PowerManager::class.java)
+        val keyguard = context.getSystemService(KeyguardManager::class.java)
+        if (power?.isInteractive == false) return true
+        if (keyguard?.isKeyguardLocked == true) return true
+        return !AppForeground.resumed()
     }
 
     fun restoreIncoming(context: Context, conversationId: String, callId: String, mode: String, from: String) {
@@ -419,6 +445,8 @@ object CallController {
             playbackId = route.id,
         )
         AirdTelecom.reportOutgoing(context, peer, mode == "video")
+        CallDevices.play(context, null, route, lock = false)
+        startRingback()
         scope.launch {
             try {
                 val response = AirdHttp.send(
@@ -1211,14 +1239,31 @@ object CallController {
     private fun ring(context: Context) {
         acquireRingWakeLock(context)
         if (ringer?.isPlaying == true) return
-        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE) ?: return
-        ringer = RingtoneManager.getRingtone(context.applicationContext, uri)?.apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) isLooping = true
-            audioAttributes = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+        val appContext = context.applicationContext
+        val audio = appContext.getSystemService(AudioManager::class.java)
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build()
+        if (audio != null) {
+            val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+                .setAudioAttributes(attrs)
                 .build()
-            play()
+            ringAudio = audio
+            ringFocus = request
+            audio.requestAudioFocus(request)
+        }
+        val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
+            ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+            ?: return
+        val tone = RingtoneManager.getRingtone(appContext, uri) ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) tone.isLooping = true
+        tone.audioAttributes = attrs
+        ringer = tone
+        try {
+            tone.play()
+        } catch (_: Exception) {
+            ringer = null
         }
     }
 
@@ -1243,7 +1288,42 @@ object CallController {
         } catch (_: Exception) {
         }
         ringer = null
+        val focus = ringFocus
+        if (focus != null) {
+            try {
+                ringAudio?.abandonAudioFocusRequest(focus)
+            } catch (_: Exception) {
+            }
+        }
+        ringFocus = null
+        ringAudio = null
+        stopRingback()
         releaseRingWakeLock()
+    }
+
+    /** Local ringback for the person placing the call. Incoming rings use [ring]. */
+    private fun startRingback() {
+        if (ringback != null) return
+        try {
+            val tone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 80)
+            tone.startTone(ToneGenerator.TONE_SUP_RINGTONE)
+            ringback = tone
+        } catch (_: Exception) {
+            ringback = null
+        }
+    }
+
+    private fun stopRingback() {
+        val tone = ringback
+        ringback = null
+        try {
+            tone?.stopTone()
+        } catch (_: Exception) {
+        }
+        try {
+            tone?.release()
+        } catch (_: Exception) {
+        }
     }
 
     private fun releaseRingWakeLock() {

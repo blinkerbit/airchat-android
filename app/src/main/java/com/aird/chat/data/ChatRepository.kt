@@ -1469,7 +1469,11 @@ object ChatRepository {
         optimistic: Boolean,
         existingLocalId: String? = null,
     ): Boolean {
-        val sealed = ChatE2E.encrypt(context, convId, body)
+        var sealed = ChatE2E.encrypt(context, convId, body)
+        if (sealed == null) {
+            ChatE2E.prepare(context, Session.username.value)
+            sealed = ChatE2E.encrypt(context, convId, body)
+        }
         if (sealed == null) {
             _error.value = "This conversation is still locked"
             AirdSocket.send(JSONObject().put("type", "chat_e2e_need_key").put("conversation_id", convId).toString())

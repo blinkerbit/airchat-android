@@ -1,10 +1,7 @@
 package com.aird.ui
 
 import android.annotation.SuppressLint
-import android.os.Handler
-import android.os.Looper
 import android.webkit.CookieManager
-import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -18,9 +15,11 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -36,14 +35,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.credentials.exceptions.CreateCredentialCancellationException
 import com.aird.ServerStore
 import com.aird.security.HostPolicy
-import com.aird.session.AirdHttp
 import com.aird.session.PasskeyDevice
+import com.aird.session.enableAppPasskeys
+import com.aird.session.passkeyFailure
+import com.aird.session.registerDevicePasskey
 import kotlinx.coroutines.delay
-import org.json.JSONObject
 
 private const val OFFER_SECONDS = 20
 
@@ -111,17 +110,12 @@ fun PasskeyOffer(username: String, onContinue: () -> Unit) {
 @Composable
 fun PasskeyRegisterDialog(username: String, onDismiss: () -> Unit) {
     var error by remember { mutableStateOf("") }
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false, dismissOnClickOutside = false),
-    ) {
+    Surface(Modifier.fillMaxSize()) {
         if (error.isNotEmpty()) {
-            androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
-                Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
-                    Text("Passkey was not registered", style = MaterialTheme.typography.headlineSmall)
-                    Text(error, modifier = Modifier.padding(top = 12.dp))
-                    TextButton(onClick = onDismiss, modifier = Modifier.padding(top = 16.dp)) { Text("Close") }
-                }
+            Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.Center) {
+                Text("Passkey was not registered", style = MaterialTheme.typography.headlineSmall)
+                Text(error, modifier = Modifier.padding(top = 12.dp))
+                TextButton(onClick = onDismiss, modifier = Modifier.padding(top = 16.dp)) { Text("Close") }
             }
         } else {
             PasskeyCeremony(
@@ -135,9 +129,8 @@ fun PasskeyRegisterDialog(username: String, onDismiss: () -> Unit) {
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@SuppressLint("SetJavaScriptEnabled")
 @Composable
-private fun PasskeyCeremony(
+fun PasskeyCeremony(
     username: String,
     onRegistered: () -> Unit,
     onCancel: () -> Unit,
@@ -145,41 +138,117 @@ private fun PasskeyCeremony(
 ) {
     val context = LocalContext.current
     var mode by remember { mutableStateOf<PasskeyDevice.Mode?>(null) }
-    val finished = remember { mutableStateOf(false) }
-    val bridge = remember {
-        PasskeyBridge(
-            onOk = { id ->
-                if (finished.value) return@PasskeyBridge
-                finished.value = true
-                if (id.isNotBlank()) PasskeyDevice.markCredential(context, username, id)
-                else PasskeyDevice.markAuthentik(context, username)
-                onRegistered()
-            },
-            onFail = { message ->
-                if (finished.value) return@PasskeyBridge
-                finished.value = true
-                onFailed(message.ifBlank { "Passkey registration failed." })
-            },
-        )
-    }
+    var resolveError by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
         mode = try {
             PasskeyDevice.resolve(context)
         } catch (_: Exception) {
             null
         }
-        if (mode == null) onFailed("Passkeys are not available for this server.")
+        if (mode == null) resolveError = true
+    }
+    if (resolveError) {
+        LaunchedEffect(Unit) { onFailed("Passkeys are not available for this server.") }
+        return
     }
     val current = mode
     if (current == null) {
-        androidx.compose.material3.Surface(Modifier.fillMaxSize()) {
-            Text("Checking passkey…", modifier = Modifier.padding(24.dp))
+        Scaffold(
+            topBar = {
+                TopAppBar(
+                    title = { Text("Register passkey") },
+                    navigationIcon = { TextButton(onClick = onCancel) { Text("Cancel") } },
+                )
+            },
+        ) { padding ->
+            Column(
+                Modifier.padding(padding).fillMaxSize(),
+                verticalArrangement = Arrangement.Center,
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                CircularProgressIndicator()
+                Text("Checking passkey…", modifier = Modifier.padding(top = 16.dp))
+            }
         }
         return
     }
-    val server = ServerStore.get(context)
+    when (current) {
+        PasskeyDevice.Mode.Aird -> AirdPasskeyCeremony(
+            username = username,
+            onRegistered = onRegistered,
+            onCancel = onCancel,
+            onFailed = onFailed,
+        )
+        is PasskeyDevice.Mode.Authentik -> AuthentikPasskeyCeremony(
+            url = current.url,
+            username = username,
+            onRegistered = onRegistered,
+            onCancel = onCancel,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AirdPasskeyCeremony(
+    username: String,
+    onRegistered: () -> Unit,
+    onCancel: () -> Unit,
+    onFailed: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    var status by remember { mutableStateOf("Linking this app to the server…") }
+    var running by remember { mutableStateOf(true) }
+    LaunchedEffect(username) {
+        if (!running) return@LaunchedEffect
+        try {
+            status = "Linking this app to the server…"
+            val id = registerDevicePasskey(context)
+            if (id.isNotBlank()) PasskeyDevice.markCredential(context, username, id)
+            running = false
+            onRegistered()
+        } catch (_: CreateCredentialCancellationException) {
+            running = false
+            onCancel()
+        } catch (error: Exception) {
+            running = false
+            onFailed(passkeyFailure(error))
+        }
+    }
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Register passkey") },
+                navigationIcon = {
+                    TextButton(onClick = onCancel, enabled = running) { Text("Cancel") }
+                },
+            )
+        },
+    ) { padding ->
+        Column(
+            Modifier.padding(padding).fillMaxSize().padding(24.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (running) CircularProgressIndicator()
+            Text(status, modifier = Modifier.padding(top = 16.dp))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun AuthentikPasskeyCeremony(
+    url: String,
+    username: String,
+    onRegistered: () -> Unit,
+    onCancel: () -> Unit,
+) {
+    val context = LocalContext.current
     val sawFlow = remember { mutableStateOf(false) }
-    fun succeedAuthentik() {
+    val finished = remember { mutableStateOf(false) }
+    fun finish() {
         if (finished.value) return
         finished.value = true
         PasskeyDevice.markAuthentik(context, username)
@@ -191,9 +260,7 @@ private fun PasskeyCeremony(
                 title = { Text("Register passkey") },
                 navigationIcon = { TextButton(onClick = onCancel) { Text("Cancel") } },
                 actions = {
-                    if (current is PasskeyDevice.Mode.Authentik) {
-                        TextButton(onClick = { succeedAuthentik() }, enabled = sawFlow.value) { Text("Done") }
-                    }
+                    TextButton(onClick = { finish() }, enabled = sawFlow.value) { Text("Done") }
                 },
             )
         },
@@ -211,137 +278,27 @@ private fun PasskeyCeremony(
                     @Suppress("DEPRECATION")
                     settings.allowUniversalAccessFromFileURLs = false
                     settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    enableAppPasskeys()
                     CookieManager.getInstance().setAcceptCookie(true)
                     CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
-                    if (current is PasskeyDevice.Mode.Aird) addJavascriptInterface(bridge, "AirdPasskey")
                     webViewClient = object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
                             val target = request.url?.toString().orEmpty()
-                            if (!HostPolicy.isSafeRemoteUrl(target)) return true
-                            return false
+                            return !HostPolicy.isSafeRemoteUrl(target)
                         }
 
-                        override fun onPageFinished(view: WebView?, url: String?) {
-                            if (view == null || url.isNullOrBlank()) return
-                            if (current is PasskeyDevice.Mode.Aird) {
-                                if (!HostPolicy.sameHost(server, url)) return
-                                val token = JSONObject.quote(AirdHttp.xsrf(server))
-                                view.evaluateJavascript(registerScript(token), null)
-                                return
-                            }
-                            val path = android.net.Uri.parse(url).path.orEmpty().lowercase()
+                        override fun onPageFinished(view: WebView?, loaded: String?) {
+                            if (loaded.isNullOrBlank()) return
+                            val path = android.net.Uri.parse(loaded).path.orEmpty().lowercase()
                             val inFlow = path.contains("webauthn") || path.contains("/if/flow/")
                             if (inFlow) sawFlow.value = true
-                            else if (sawFlow.value) succeedAuthentik()
+                            else if (sawFlow.value) finish()
                         }
                     }
                     CookieManager.getInstance().flush()
-                    val start = when (current) {
-                        PasskeyDevice.Mode.Aird -> server.trimEnd('/') + "/api/webauthn/status"
-                        is PasskeyDevice.Mode.Authentik -> current.url
-                    }
-                    if (HostPolicy.isSafeRemoteUrl(start)) loadUrl(start)
+                    if (HostPolicy.isSafeRemoteUrl(url)) loadUrl(url)
                 }
             },
         )
     }
 }
-
-private class PasskeyBridge(
-    private val onOk: (String) -> Unit,
-    private val onFail: (String) -> Unit,
-) {
-    private val main = Handler(Looper.getMainLooper())
-
-    @JavascriptInterface
-    fun ok(id: String) {
-        main.post { onOk(id) }
-    }
-
-    @JavascriptInterface
-    fun fail(message: String) {
-        main.post { onFail(message) }
-    }
-}
-
-private fun registerScript(quotedToken: String): String = """
-(function(){
-  if (window.__airdPasskeyStarted) return;
-  window.__airdPasskeyStarted = true;
-  function b64ToBuf(b64){
-    var pad = (4 - (b64.length % 4)) % 4;
-    var s = (b64 + '='.repeat(pad)).replace(/-/g,'+').replace(/_/g,'/');
-    var bin = atob(s);
-    var out = new Uint8Array(bin.length);
-    for (var i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-    return out.buffer;
-  }
-  function bufToB64(buf){
-    var bytes = new Uint8Array(buf);
-    var bin = '';
-    for (var i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-    return btoa(bin).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-  }
-  function credJson(cred){
-    var r = cred.response;
-    return {
-      id: cred.id,
-      rawId: bufToB64(cred.rawId),
-      type: cred.type,
-      authenticatorAttachment: cred.authenticatorAttachment || undefined,
-      response: {
-        clientDataJSON: bufToB64(r.clientDataJSON),
-        attestationObject: bufToB64(r.attestationObject),
-        transports: r.getTransports ? r.getTransports() : []
-      }
-    };
-  }
-  var token = $quotedToken;
-  if (!navigator.credentials || !window.PublicKeyCredential) {
-    AirdPasskey.fail('This device cannot create a passkey.');
-    return;
-  }
-  fetch('/api/webauthn/register/options', {
-    method: 'POST',
-    credentials: 'same-origin',
-    headers: {'Content-Type':'application/json','X-XSRFToken': token},
-    body: '{}'
-  }).then(function(res){
-    return res.json().then(function(body){
-      if (!res.ok) throw new Error(body.error || 'Could not start passkey registration.');
-      return body;
-    });
-  }).then(function(options){
-    delete options.prfSalt;
-    options.challenge = b64ToBuf(options.challenge);
-    if (options.user && options.user.id) options.user.id = b64ToBuf(options.user.id);
-    if (Array.isArray(options.excludeCredentials)) {
-      options.excludeCredentials = options.excludeCredentials.map(function(c){
-        c.id = b64ToBuf(c.id);
-        return c;
-      });
-    }
-    options.authenticatorSelection = Object.assign(
-      {residentKey:'preferred', userVerification:'preferred'},
-      options.authenticatorSelection || {},
-      {authenticatorAttachment:'platform'}
-    );
-    return navigator.credentials.create({publicKey: options});
-  }).then(function(cred){
-    if (!cred) throw new Error('Passkey registration was cancelled.');
-    return fetch('/api/webauthn/register/verify', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: {'Content-Type':'application/json','X-XSRFToken': token},
-      body: JSON.stringify({credential: credJson(cred), nickname: 'Android', transports: cred.response.getTransports ? cred.response.getTransports() : []})
-    }).then(function(res){
-      return res.json().then(function(body){
-        if (!res.ok) throw new Error(body.error || 'Passkey registration failed.');
-        AirdPasskey.ok(body.id || cred.id || '');
-      });
-    });
-  }).catch(function(err){
-    AirdPasskey.fail((err && err.message) ? err.message : 'Passkey registration failed.');
-  });
-})();
-""".trimIndent()

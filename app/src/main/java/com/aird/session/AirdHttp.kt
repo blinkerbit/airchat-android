@@ -310,20 +310,30 @@ private class AndroidCookieJar : CookieJar {
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         val manager = CookieManager.getInstance()
         val httpScheme = if (url.scheme == "wss" || url.scheme == "https") "https" else "http"
-        val httpUrl = url.newBuilder().scheme(httpScheme).build()
+        val httpUrl = url.newBuilder().scheme(httpScheme).build().toString()
         val hostUrl = "$httpScheme://${url.host}"
-        val header = manager.getCookie(httpUrl.toString())
+        val header = manager.getCookie(httpUrl)
             ?: manager.getCookie(hostUrl)
             ?: manager.getCookie(url.toString())
             ?: return emptyList()
         return header.split(';').mapNotNull { part ->
             val trimmed = part.trim()
-            if (trimmed.isEmpty() || trimmed.contains('=').not()) return@mapNotNull null
+            if (trimmed.isEmpty() || !trimmed.contains('=')) return@mapNotNull null
             val name = trimmed.substringBefore('=').trim()
-            if (name.equals("Path", true) || name.equals("Expires", true) || name.equals("Max-Age", true)) {
+            val rawValue = trimmed.substringAfter('=').trim()
+            if (name.equals("Path", true) || name.equals("Expires", true) || name.equals("Max-Age", true) || name.equals("Domain", true)) {
                 return@mapNotNull null
             }
-            Cookie.parse(httpUrl, trimmed)
+            try {
+                Cookie.Builder()
+                    .name(name)
+                    .value(rawValue.trim('"'))
+                    .domain(url.host)
+                    .path("/")
+                    .build()
+            } catch (_: Exception) {
+                Cookie.parse(url, "$name=$rawValue; Path=/")
+            }
         }
     }
 }
