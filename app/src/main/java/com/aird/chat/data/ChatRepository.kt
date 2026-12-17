@@ -202,6 +202,7 @@ object ChatRepository {
                     if (user.isEmpty() || items.isEmpty() || warmUser != user) return@collect
                     try {
                         LocalStore.db(ctx, user)?.conversations()?.replace(items.mapIndexed { i, c -> c.toEntity(i) })
+                        ChatNotifier.publishConversations(ctx, items)
                         last = items
                     } catch (err: Exception) {
                         if (err is kotlin.coroutines.cancellation.CancellationException) throw err
@@ -483,7 +484,7 @@ object ChatRepository {
         val previous = _activeId.value
         if (previous == conversationId && _messages.value.isNotEmpty()) {
             touchConversation(context, conversationId, unread = 0)
-            if (context !is ChatBubbleActivity) ChatNotifier.cancel(context, conversationId)
+            ChatNotifier.clearUnread(context, conversationId)
             refreshOpen(context, conversationId, mark = true)
             return
         }
@@ -509,7 +510,7 @@ object ChatRepository {
         }
         _activeId.value = conversationId
         touchConversation(context, conversationId, unread = 0)
-        if (context !is ChatBubbleActivity) ChatNotifier.cancel(context, conversationId)
+        ChatNotifier.clearUnread(context, conversationId)
         refreshOpen(context, conversationId, mark = true)
     }
 
@@ -1011,6 +1012,23 @@ object ChatRepository {
             caption.trim(),
             replyToId,
         )
+    }
+
+    suspend fun sendGifUrl(context: Context, gifUrl: String, title: String = "") {
+        val convId = _activeId.value
+        if (convId.isEmpty() || gifUrl.isEmpty()) return
+        val bytes = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            try {
+                val req = okhttp3.Request.Builder().url(gifUrl).build()
+                AirdHttp.client.newCall(req).execute().use { res ->
+                    if (res.isSuccessful) res.body?.bytes() else null
+                }
+            } catch (_: Exception) {
+                null
+            }
+        } ?: return
+        val filename = if (title.isNotBlank()) "${title.replace(Regex("[^a-zA-Z0-9]"), "_")}.gif" else "klipy.gif"
+        attachBytes(context, filename, "image/gif", bytes, "", null)
     }
 
     suspend fun saveCopy(context: Context, message: ChatMessage, attachment: ChatAttachment, destDir: String) {
@@ -1873,7 +1891,7 @@ object ChatRepository {
 
     private suspend fun toConversation(context: Context, item: JSONObject): Conversation {
         val id = item.optString("id")
-        val request = item.optString("request")
+        val request = item.clean("request")
         var preview = when (request) {
             "incoming" -> "Chat request"
             "outgoing" -> "Waiting for acceptance"
@@ -1901,8 +1919,8 @@ object ChatRepository {
         }
         return Conversation(
             id = id,
-            title = item.optString("title"),
-            peer = item.optString("peer_username"),
+            title = item.clean("title"),
+            peer = item.clean("peer_username"),
             preview = preview,
             unread = item.optInt("unread"),
             updatedAt = item.optString("updated_at"),
@@ -1913,6 +1931,9 @@ object ChatRepository {
             request = request,
         )
     }
+
+    /** JSON null is not an empty string: optString turns it into the word "null". */
+    private fun JSONObject.clean(name: String): String = if (isNull(name)) "" else optString(name)
 
     private fun jsonObject(value: Any?): JSONObject? = when (value) {
         is JSONObject -> value

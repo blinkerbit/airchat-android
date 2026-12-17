@@ -102,8 +102,9 @@ object AirdMotion {
 
     fun through(reduced: Boolean): ContentTransform {
         if (reduced) return fadeIn(fade(90)) togetherWith fadeOut(fade(70))
-        return (fadeIn(tween(220, delayMillis = 60, easing = EmphasizedDecelerate)) + scaleIn(tween(220, delayMillis = 60, easing = EmphasizedDecelerate), initialScale = 0.96f)) togetherWith
-            fadeOut(tween(90, easing = EmphasizedAccelerate))
+        val slide = spring<IntOffset>(dampingRatio = 0.82f, stiffness = 1800f, visibilityThreshold = IntOffset(1, 1))
+        return (slideInHorizontally(slide) { it / 5 } + fadeIn(tween(140))) togetherWith
+            (slideOutHorizontally(tween(150)) { -it / 5 } + fadeOut(tween(110)))
     }
 
     fun <S> AnimatedContentTransitionScope<S>.slide(forward: Boolean, reduced: Boolean): ContentTransform {

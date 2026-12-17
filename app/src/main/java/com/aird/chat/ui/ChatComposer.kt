@@ -115,6 +115,7 @@ fun Composer(
     onPickAird: () -> Unit,
     onSend: () -> Unit,
     onContent: (Uri, String, Boolean) -> Unit,
+    onPickGif: ((String, String) -> Unit)? = null,
     members: List<String> = emptyList(),
 ) {
     val textColor = MaterialTheme.colorScheme.onSurface.toArgb()
@@ -123,6 +124,7 @@ fun Composer(
     val panelEnter = if (reduced) EnterTransition.None else fadeIn(tween(200)) + expandVertically(tween(220))
     val panelExit = if (reduced) ExitTransition.None else fadeOut(tween(180)) + shrinkVertically(tween(200))
     var shownReply by remember { mutableStateOf(reply) }
+    var attach by remember { mutableStateOf(false) }
     if (reply.isNotEmpty()) shownReply = reply
 
     // Enhancement #5: pending image state
@@ -584,15 +586,10 @@ fun Composer(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             IconButton(
-                onClick = {
-                    if (panel == "plus") onPanel("") else openChrome("plus")
-                },
-                modifier = Modifier.size(40.dp)
+                onClick = { attach = true },
+                modifier = Modifier.size(40.dp),
             ) {
-                Icon(
-                    if (panel == "plus") Icons.Default.Close else Icons.Default.Add,
-                    contentDescription = if (panel == "plus") "Close" else "More",
-                )
+                Icon(Icons.Default.Add, contentDescription = "Attach")
             }
             IconButton(
                 onClick = {
@@ -657,6 +654,7 @@ fun Composer(
                         }
                         // Enhancement #5: set pendingImage instead of calling onContent directly
                         ViewCompat.setOnReceiveContentListener(this, arrayOf("image/*", "image/gif")) { _, payload ->
+                            com.aird.AppLock.pauseLocking(30_000L)
                             val clip = payload.clip
                             for (i in 0 until clip.itemCount) {
                                 val uri = clip.getItemAt(i).uri ?: continue
@@ -738,23 +736,25 @@ fun Composer(
         val chromeEnter = if (reduced) EnterTransition.None else expandVertically(tween(160, easing = FastOutSlowInEasing)) + fadeIn(tween(140))
         val chromeExit = if (reduced) ExitTransition.None else shrinkVertically(tween(160, easing = FastOutSlowInEasing)) + fadeOut(tween(120))
         Column(Modifier.fillMaxWidth()) {
-        AnimatedVisibility(
-            visible = panel == "plus" && voiceMode == 0,
-            enter = chromeEnter,
-            exit = chromeExit,
-        ) {
-            PlusPanel(
-                onClose = { onPanel("") },
-                onPhotos = onPhotos,
-                onTakePhoto = onTakePhoto,
-                onRecordVideo = onRecordVideo,
-                onPickDevice = onPickDevice,
-                onPickAird = onPickAird,
-                onToken = { token ->
-                    val base = draftState.value.trimEnd()
-                    val next = if (base.isEmpty()) "$token " else "$base $token "
-                    caretRequest = next to next.length
-                    draftSink.value(next)
+        if (attach) {
+            com.aird.ui.OptionSheet(
+                title = "Attach",
+                options = listOf(
+                    com.aird.model.Option("camera", "Camera"),
+                    com.aird.model.Option("video", "Video"),
+                    com.aird.model.Option("photos", "Photos"),
+                    com.aird.model.Option("files", "Files"),
+                ),
+                onDismiss = { attach = false },
+                onPick = { option ->
+                    attach = false
+                    com.aird.AppLock.pauseLocking(45_000L)
+                    when (option.id) {
+                        "camera" -> onTakePhoto()
+                        "video" -> onRecordVideo()
+                        "photos" -> onPhotos()
+                        "files" -> onPickDevice()
+                    }
                 },
             )
         }
@@ -775,6 +775,10 @@ fun Composer(
                     val (next, caret) = insertAtCursor(draftState.value, cursor, emoji)
                     caretRequest = next to caret
                     draftSink.value(next)
+                },
+                onPickGif = { url, title ->
+                    onPanel("")
+                    onPickGif?.invoke(url, title)
                 },
             )
         }

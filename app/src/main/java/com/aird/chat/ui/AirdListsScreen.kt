@@ -67,9 +67,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import com.aird.designsystem.haptics.LocalAirdHaptics
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
@@ -90,10 +89,11 @@ import com.aird.chat.model.ListEntry
 import com.aird.chat.model.ListGroup
 import com.aird.chat.model.ListSummary
 import com.aird.session.Session
+import com.aird.designsystem.haptics.LocalAirdHaptics
+import com.aird.designsystem.motion.AirdMotion
 import com.aird.ui.LocalAirdReducedMotion
 import com.aird.ui.airdHide
 import com.aird.ui.airdInset
-import com.aird.ui.airdPush
 import com.aird.ui.airdReveal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -107,6 +107,7 @@ import java.util.Calendar
 fun AirdListsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val haptics = LocalAirdHaptics.current
     var lists by remember { mutableStateOf(listOf<ListSummary>()) }
     var groups by remember { mutableStateOf(listOf<ListGroup>()) }
     var query by remember { mutableStateOf("") }
@@ -119,6 +120,8 @@ fun AirdListsScreen(onBack: () -> Unit) {
     var grouping by remember { mutableStateOf(false) }
     var organizing by remember { mutableStateOf(false) }
     var movingId by remember { mutableStateOf("") }
+    var menuList by remember { mutableStateOf<ListSummary?>(null) }
+    var confirmList by remember { mutableStateOf<ListSummary?>(null) }
     var share by remember { mutableStateOf(false) }
     var editingList by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<ListEntry?>(null) }
@@ -157,10 +160,12 @@ fun AirdListsScreen(onBack: () -> Unit) {
             try {
                 block()
                 error = ""
+                haptics.confirm()
             } catch (err: CancellationException) {
                 throw err
             } catch (err: Exception) {
                 error = err.message ?: "Could not save"
+                haptics.reject()
             }
         }
     }
@@ -277,7 +282,7 @@ fun AirdListsScreen(onBack: () -> Unit) {
             AnimatedContent(
                 targetState = openId.isBlank(),
                 modifier = Modifier.weight(1f).fillMaxWidth(),
-                transitionSpec = { airdPush(forward = !targetState, reduced = reduced) },
+                transitionSpec = { with(AirdMotion) { slide(!targetState, reduced) } },
                 label = "lists",
             ) { index ->
                 if (index) {
@@ -332,8 +337,12 @@ fun AirdListsScreen(onBack: () -> Unit) {
                                     ListCard(
                                         row,
                                         groups,
-                                        onOpen = { openId = row.id },
+                                        onOpen = {
+                                            haptics.lightTick()
+                                            openId = row.id
+                                        },
                                         onMove = { movingId = row.id },
+                                        onLongPress = { menuList = row },
                                         modifier = Modifier.animateItem(),
                                     )
                                 }
@@ -559,16 +568,54 @@ fun AirdListsScreen(onBack: () -> Unit) {
             dismissButton = { TextButton(onClick = { removing = null }) { Text("Cancel") } },
         )
     }
+    menuList?.let { row ->
+        com.aird.ui.OptionSheet(
+            title = row.title.ifBlank { "List" },
+            options = listOf(
+                com.aird.model.Option("open", "Open"),
+                com.aird.model.Option("move", "Move"),
+                com.aird.model.Option("delete", "Delete", destructive = true),
+            ),
+            onDismiss = { menuList = null },
+            onPick = { option ->
+                menuList = null
+                when (option.id) {
+                    "open" -> openId = row.id
+                    "move" -> movingId = row.id
+                    "delete" -> confirmList = row
+                }
+            },
+        )
+    }
+    confirmList?.let { row ->
+        AlertDialog(
+            onDismissRequest = { confirmList = null },
+            title = { Text("Delete ${row.title.ifBlank { "list" }}?") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmList = null
+                    work {
+                        CollabRepository.deleteList(context, row.id)
+                        if (openId == row.id) openId = ""
+                        loadBoard()
+                    }
+                }) { Text("Delete") }
+            },
+            dismissButton = { TextButton(onClick = { confirmList = null }) { Text("Cancel") } },
+        )
+    }
     ConfettiBurst(active = celebrate, onFinished = { celebrate = false })
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ListCard(
     row: ListSummary,
     groups: List<ListGroup>,
     onOpen: () -> Unit,
     onMove: () -> Unit,
+    onLongPress: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val groupName = groups.firstOrNull { it.id == row.groupId }?.name ?: "Ungrouped"
@@ -577,8 +624,11 @@ private fun ListCard(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
     ) {
-        Row(Modifier.fillMaxWidth().padding(start = 14.dp, top = 12.dp, bottom = 12.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f).clickable(onClick = onOpen).padding(end = 8.dp)) {
+        Row(
+            Modifier.fillMaxWidth().combinedClickable(onClick = onOpen, onLongClick = onLongPress).padding(start = 14.dp, top = 12.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f).padding(end = 8.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         row.title.ifBlank { "Untitled" },
@@ -663,7 +713,7 @@ private fun ListDetail(
     var activeTag by remember(list.id) { mutableStateOf("") }
     var tagging by remember(list.id) { mutableStateOf(false) }
     var tagName by remember(list.id) { mutableStateOf("") }
-    val haptic = LocalHapticFeedback.current
+    val haptic = LocalAirdHaptics.current
     val tags = items.flatMap { it.labels }.map { it.trim().removePrefix("#") }.filter { it.isNotEmpty() }.distinct()
     val visible = if (activeTag.isBlank()) items else items.filter { row ->
         activeTag in row.labels.map { label -> label.removePrefix("#") }
@@ -762,11 +812,11 @@ private fun ListDetail(
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 TextButton(onClick = { onMarkDone(chosen); selected = emptySet() }) { Text("Mark done") }
                 TextButton(onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    haptic.lightTick()
                     onIndent(chosen)
                 }) { Text("Indent") }
                 TextButton(onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    haptic.lightTick()
                     onOutdent(chosen)
                 }) { Text("Outdent") }
                 TextButton(onClick = { tagging = true }) { Text("Tag") }
@@ -787,11 +837,11 @@ private fun ListDetail(
             }
             Row(Modifier.fillMaxWidth()) {
                 TextButton(onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    haptic.lightTick()
                     onOutdent(listOf(current))
                 }) { Text("Outdent") }
                 TextButton(onClick = {
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    haptic.lightTick()
                     onIndent(listOf(current))
                 }) { Text("Indent") }
                 TextButton(onClick = { onFocus("") }) { Text("Hide") }

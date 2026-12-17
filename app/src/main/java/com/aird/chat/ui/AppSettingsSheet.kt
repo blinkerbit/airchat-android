@@ -31,6 +31,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Face
 import androidx.compose.material.icons.filled.Key
@@ -38,11 +39,13 @@ import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Password
 import androidx.compose.material.icons.filled.Settings
+import com.aird.feature.settings.DeviceAccess
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -51,7 +54,9 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -63,14 +68,14 @@ import androidx.compose.ui.unit.sp
 import com.aird.ServerStore
 import com.aird.auth.AuthFlow
 import com.aird.chat.data.EmojiPreferences
-import com.aird.session.AirdHttp
-import com.aird.session.PasskeyDevice
-import com.aird.session.Session
-import com.aird.ui.PasskeyRegisterDialog
-import com.aird.theme.AirdPalettes
 import com.aird.theme.ThemeStore
+import com.aird.session.Session
+import com.aird.ui.SignInStepForm
+import com.aird.theme.AirdPalettes
+import com.aird.designsystem.motion.AirdMotion
+import kotlinx.coroutines.launch
 import com.aird.ui.LocalAirdReducedMotion
-import com.aird.ui.airdPush
+import com.aird.designsystem.haptics.LocalAirdHaptics
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -82,7 +87,12 @@ fun AppSettingsSheet(onDismiss: () -> Unit) {
     val reduced = LocalAirdReducedMotion.current
     var page by remember { mutableStateOf("home") }
     BackHandler {
-        if (page == "security") page = "home" else onDismiss()
+        if (page == "security") {
+            AuthFlow.cancelEnrollment()
+            page = "home"
+        } else {
+            onDismiss()
+        }
     }
 
     ModalBottomSheet(
@@ -91,7 +101,7 @@ fun AppSettingsSheet(onDismiss: () -> Unit) {
     ) {
         AnimatedContent(
             targetState = page,
-            transitionSpec = { airdPush(forward = targetState == "security", reduced = reduced) },
+            transitionSpec = { with(AirdMotion) { slide(targetState == "security", reduced) } },
             label = "settingsPage",
         ) { current ->
             if (current == "security") {
@@ -145,6 +155,41 @@ fun AppSettingsSheet(onDismiss: () -> Unit) {
                         Text("Account security", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
                         Text(
                             "Password and passkey",
+                            fontSize = 12.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Icon(
+                        Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            val access = remember { DeviceAccess.read(context) }
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { DeviceAccess.openBattery(context) }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(
+                        Icons.Default.BatteryChargingFull,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(20.dp),
+                    )
+                    Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                        Text("Battery optimization for calls", fontWeight = FontWeight.SemiBold, fontSize = 15.sp)
+                        Text(
+                            if (access.unrestricted) "Unrestricted · Allowed for incoming calls" else "Optimized · Tap to allow calls in background",
                             fontSize = 12.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -305,6 +350,9 @@ fun AppSettingsSheet(onDismiss: () -> Unit) {
                             }
                         }
                     }
+                    val feel by ThemeStore.prefs.collectAsStateWithLifecycle()
+                    FeelSwitch("Haptics", feel.haptics) { ThemeStore.setHaptics(context, it) }
+                    FeelSwitch("Sounds", feel.sounds) { ThemeStore.setSounds(context, it) }
                 }
             }
         }
@@ -314,22 +362,28 @@ fun AppSettingsSheet(onDismiss: () -> Unit) {
 }
 
 @Composable
+private fun FeelSwitch(title: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    val haptics = LocalAirdHaptics.current
+    Row(Modifier.fillMaxWidth().padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+        Switch(checked = checked, onCheckedChange = {
+            haptics.toggle(it)
+            onChange(it)
+        })
+    }
+}
+
+@Composable
 private fun AccountSecurityPage(onBack: () -> Unit) {
     val context = LocalContext.current
-    var passwordUrl by remember { mutableStateOf("") }
-    var passkeyUrl by remember { mutableStateOf("") }
-    var loaded by remember { mutableStateOf(false) }
-    var register by remember { mutableStateOf(false) }
-    val username = Session.username.collectAsState().value
-    val devicePasskey = username.isNotBlank() && PasskeyDevice.hasLocal(context, username)
-    // Signed in through the browser: passkeys are set up there (Open passkey page), not in the app.
-    val browserSignIn = remember { AuthFlow.hasTokens(context) }
-    LaunchedEffect(Unit) {
-        val links = loadAccountSecurity(context)
-        passwordUrl = links.first
-        passkeyUrl = links.second
-        loaded = true
-    }
+    val scope = rememberCoroutineScope()
+    var setup by remember { mutableStateOf(false) }
+    val step by AuthFlow.step.collectAsStateWithLifecycle()
+    val busy by AuthFlow.busy.collectAsStateWithLifecycle()
+    val enrolling by AuthFlow.enrolling.collectAsStateWithLifecycle()
+    val notice by AuthFlow.notice.collectAsStateWithLifecycle()
+    val server = ServerStore.get(context)
+    val passwordUrl = server.trimEnd('/') + "/if/flow/default-password-change/"
     Column(
         Modifier
             .fillMaxWidth()
@@ -344,41 +398,44 @@ private fun AccountSecurityPage(onBack: () -> Unit) {
             Text("Account security", fontSize = 20.sp, fontWeight = FontWeight.Bold)
         }
         Text(
-            "Sign-in is managed by Authentik. These open in the browser, which may ask you to sign in once.",
+            "Passkeys are saved with Authentik on this device.",
             fontSize = 13.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(bottom = 16.dp),
         )
-        if (!loaded) {
-            Text("Loading…", fontSize = 13.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        if (notice.isNotBlank()) {
+            Text(notice, color = MaterialTheme.colorScheme.primary, modifier = Modifier.padding(bottom = 12.dp))
         }
-        if (passwordUrl.isNotBlank()) {
+        if (setup || enrolling) {
+            SignInStepForm(
+                step = step,
+                busy = busy,
+                onIdentify = { uid, password -> scope.launch { AuthFlow.submitCredentials(context, uid, password) } },
+                onPassword = { scope.launch { AuthFlow.submitPassword(context, it) } },
+                onCode = { scope.launch { AuthFlow.submitCode(context, it) } },
+                onPasskey = {
+                    val activity = context as? android.app.Activity ?: return@SignInStepForm
+                    scope.launch { AuthFlow.submitPasskey(activity) }
+                },
+                onCodeInstead = { AuthFlow.useCodeInstead() },
+            )
+        } else {
+            SecurityLink(
+                icon = Icons.Default.Key,
+                title = "Passkey",
+                detail = "Create a passkey for the next sign-in",
+                onClick = {
+                    setup = true
+                    scope.launch { AuthFlow.beginEnrollment(context) }
+                },
+            )
             SecurityLink(
                 icon = Icons.Default.Password,
                 title = "Change password",
-                detail = "Open the Authentik password page",
+                detail = "Open the password page",
                 onClick = { openSecurityPage(context, passwordUrl) },
             )
         }
-        if (!browserSignIn) {
-            SecurityLink(
-                icon = Icons.Default.Key,
-                title = "Register passkey",
-                detail = if (devicePasskey) "This device already has a passkey" else "Set up a passkey on this device",
-                onClick = { register = true },
-            )
-        }
-        if (passkeyUrl.isNotBlank()) {
-            SecurityLink(
-                icon = Icons.Default.Key,
-                title = "Open passkey page",
-                detail = "Open the Authentik passkey page",
-                onClick = { openSecurityPage(context, passkeyUrl) },
-            )
-        }
-    }
-    if (register && username.isNotBlank()) {
-        PasskeyRegisterDialog(username) { register = false }
     }
 }
 
@@ -410,29 +467,6 @@ private fun SecurityLink(
             )
         }
     }
-}
-
-private suspend fun loadAccountSecurity(context: android.content.Context): Pair<String, String> {
-    val server = ServerStore.get(context)
-    val fallbackPassword = joinServer(server, "/if/flow/default-password-change/")
-    val fallbackPasskey = joinServer(server, "/if/flow/default-authenticator-webauthn-setup/")
-    val response = try {
-        AirdHttp.get(context, "/api/account/security")
-    } catch (_: Exception) {
-        return fallbackPassword to fallbackPasskey
-    }
-    if (!response.ok) return fallbackPassword to fallbackPasskey
-    val json = response.json()
-    if (!json.has("password_url") && !json.has("passkey_url")) return fallbackPassword to fallbackPasskey
-    return joinServer(server, json.optString("password_url")) to joinServer(server, json.optString("passkey_url"))
-}
-
-private fun joinServer(server: String, raw: String): String {
-    val value = raw.trim()
-    if (value.isEmpty()) return ""
-    if (value.startsWith("https://") || value.startsWith("http://")) return value
-    if (value.startsWith("/") && !value.startsWith("//")) return server.trimEnd('/') + value
-    return ""
 }
 
 private fun openSecurityPage(context: android.content.Context, url: String) {

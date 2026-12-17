@@ -44,7 +44,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import com.aird.chat.data.CollabRepository
-import com.aird.ui.airdPush
+import com.aird.designsystem.haptics.LocalAirdHaptics
+import com.aird.designsystem.motion.AirdMotion
 import com.aird.chat.model.PollArtifact
 import com.aird.chat.model.PollDraft
 import com.aird.chat.model.PollSummary
@@ -56,6 +57,7 @@ import kotlinx.coroutines.launch
 fun AirdPollsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val haptics = LocalAirdHaptics.current
     var polls by remember { mutableStateOf(listOf<PollSummary>()) }
     var openId by remember { mutableStateOf("") }
     val slots by CollabRepository.slots.collectAsState()
@@ -84,10 +86,12 @@ fun AirdPollsScreen(onBack: () -> Unit) {
             try {
                 block()
                 error = ""
+                haptics.confirm()
             } catch (err: CancellationException) {
                 throw err
             } catch (err: Exception) {
                 error = err.message ?: "Could not save"
+                haptics.reject()
             }
         }
     }
@@ -125,13 +129,16 @@ fun AirdPollsScreen(onBack: () -> Unit) {
             AnimatedContent(
                 targetState = openId.isBlank(),
                 modifier = Modifier.weight(1f),
-                transitionSpec = { airdPush(forward = !targetState, reduced = reduced) },
+                transitionSpec = { with(AirdMotion) { slide(!targetState, reduced) } },
                 label = "polls",
             ) { index ->
             if (index) {
                 LazyColumn(Modifier.fillMaxSize()) {
                     items(polls, key = { it.id }) { poll ->
-                        Column(Modifier.animateItem().fillMaxWidth().clickable { openId = poll.id }.padding(vertical = 10.dp)) {
+                        Column(Modifier.animateItem().fillMaxWidth().clickable {
+                            haptics.lightTick()
+                            openId = poll.id
+                        }.padding(vertical = 10.dp)) {
                             Text(poll.question, maxLines = 2, overflow = TextOverflow.Ellipsis)
                             Text(
                                 "${poll.votes} votes${if (poll.active) "" else " · Closed"}",

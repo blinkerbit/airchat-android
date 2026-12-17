@@ -410,14 +410,14 @@ private fun ChatRow(
             )
             Spacer(Modifier.width(14.dp))
             Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         row.name,
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = if (unread) FontWeight.Bold else FontWeight.SemiBold,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier.weight(1f),
                     )
                     if (row.muted) {
                         Icon(
@@ -427,11 +427,11 @@ private fun ChatRow(
                             modifier = Modifier.padding(start = Spacing.xs).size(15.dp),
                         )
                     }
-                    Spacer(Modifier.weight(1f))
                     Text(
                         row.time,
                         style = MaterialTheme.typography.labelMedium.merge(TabularNumbers),
                         color = if (unread && !row.muted) colors.primary else colors.onSurfaceVariant,
+                        maxLines = 1,
                         modifier = Modifier.padding(start = Spacing.sm),
                     )
                 }

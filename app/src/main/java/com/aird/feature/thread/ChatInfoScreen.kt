@@ -133,7 +133,7 @@ fun ChatInfoScreen(id: String, onBack: () -> Unit) {
                     )
                     Spacer(Modifier.height(Spacing.xl))
                     Row(horizontalArrangement = Arrangement.spacedBy(Spacing.md)) {
-                        if (header.request.isEmpty()) {
+                        if (header.canCall) {
                             InfoAction(Icons.Rounded.Call, "Voice") { call(false) }
                             InfoAction(Icons.Rounded.Videocam, "Video") { call(true) }
                         }

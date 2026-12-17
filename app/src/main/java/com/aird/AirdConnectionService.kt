@@ -144,16 +144,17 @@ class AirdConnectionService : Service() {
     private fun presentIncoming(alert: Boolean) {
         val call = CallController.snapshot.value
         if (call.phase != CallPhase.Incoming) return
-        getSystemService(NotificationManager::class.java).cancel(INCOMING_FALLBACK_ID)
-        val styled = incomingNotification(call, callStyle = alert && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S, alert = alert)
-        if (tryStart(styled, remoteOnly = true, includeCall = true)) return
-        val plain = incomingNotification(call, callStyle = false, alert = alert)
-        if (tryStart(plain, remoteOnly = true, includeCall = true)) return
-        if (tryStart(plain, remoteOnly = true, includeCall = false)) return
+        val manager = getSystemService(NotificationManager::class.java)
+        val note = incomingNotification(
+            call,
+            callStyle = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S,
+            alert = alert,
+        )
         try {
-            getSystemService(NotificationManager::class.java).notify(INCOMING_FALLBACK_ID, plain)
+            manager.notify(INCOMING_FALLBACK_ID, note)
         } catch (_: RuntimeException) {
         }
+        tryStart(listening(), remoteOnly = true)
     }
 
     private fun presentJoining() {
@@ -307,19 +308,19 @@ class AirdConnectionService : Service() {
         val title = if (video) "Incoming video call" else "Incoming voice call"
         val detail = if (video) "Camera stays off until you turn it on" else "Voice call"
         val person = Person.Builder().setName(caller).setImportant(true).build()
-        val builder = NotificationCompat.Builder(this, if (alert) CALL_CHANNEL_ID else SERVICE_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, CALL_CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_stat_call)
             .setContentTitle(title)
             .setContentText(caller)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(if (alert) NotificationCompat.PRIORITY_MAX else NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_MAX)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(open)
             .addPerson(person)
-            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
-        if (alert) builder.setFullScreenIntent(open, true) else builder.setSilent(true)
-        if (alert && callStyle && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        if (alert && fullScreenAllowed()) builder.setFullScreenIntent(open, true)
+        if (callStyle && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             builder.setStyle(
                 NotificationCompat.CallStyle.forIncomingCall(person, decline, accept)
                     .setVerificationText(detail),
@@ -330,6 +331,11 @@ class AirdConnectionService : Service() {
             builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", decline)
         }
         return builder.build()
+    }
+
+    private fun fullScreenAllowed(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return true
+        return getSystemService(NotificationManager::class.java).canUseFullScreenIntent()
     }
 
     private fun callAction(action: String, requestCode: Int, call: CallSnapshot): PendingIntent {
@@ -358,7 +364,7 @@ class AirdConnectionService : Service() {
 
     companion object {
         const val CHANNEL_ID = "aird_chat_messages_v3"
-        const val CALL_CHANNEL_ID = "aird_chat_calls_v3"
+        const val CALL_CHANNEL_ID = "aird_chat_calls_v4"
         const val SERVICE_CHANNEL_ID = "aird_chat_connection"
         private const val EXTRA_MODE = "mode"
         private const val EXTRA_PEER = "peer"
@@ -395,6 +401,7 @@ class AirdConnectionService : Service() {
                 )
             }
 
+            manager.deleteNotificationChannel("aird_chat_calls_v3")
             if (manager.getNotificationChannel(CALL_CHANNEL_ID) == null) {
                 val ringtoneUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE)
                 val callAudioAttr = AudioAttributes.Builder()

@@ -38,6 +38,10 @@ data class ThreadHeader(
             online -> "Online"
             else -> "End-to-end encrypted"
         }
+
+    /** Accepted chats only. A pending request cannot place a call. */
+    val canCall: Boolean
+        get() = request != "incoming" && request != "outgoing"
 }
 
 class ThreadViewModel(

@@ -1,12 +1,18 @@
 package com.aird.feature.settings
 
+import android.Manifest
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.PowerManager
 import android.provider.Settings
+import androidx.core.content.ContextCompat
+import com.aird.model.AccessItem
+import com.aird.model.AccessKind
+import com.aird.model.PhotoGrant
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -153,6 +159,19 @@ fun SettingsScreen(onBack: () -> Unit) {
                         chevron = true,
                         onClick = { appearance = true },
                     )
+                    val feel by com.aird.theme.ThemeStore.prefs.collectAsStateWithLifecycle()
+                    SwitchRow(
+                        title = "Haptics",
+                        subtitle = "Vibration on presses and swipes",
+                        checked = feel.haptics,
+                        onCheckedChange = { com.aird.theme.ThemeStore.setHaptics(context, it) },
+                    )
+                    SwitchRow(
+                        title = "Sounds",
+                        subtitle = "Short sounds for send, calls, and reactions",
+                        checked = feel.sounds,
+                        onCheckedChange = { com.aird.theme.ThemeStore.setSounds(context, it) },
+                    )
                     SettingRow(
                         title = "Notifications",
                         subtitle = if (access.notifications) "On" else "Off · new messages won't alert you",
@@ -162,33 +181,27 @@ fun SettingsScreen(onBack: () -> Unit) {
                     )
                 }
             }
-            if (!access.fullScreen || !access.unrestricted) {
-                item(key = "reliability") {
-                    SectionHeader("Reliability")
-                    SegmentedGroup {
-                        if (!access.fullScreen) {
-                            SettingRow(
-                                title = "Ring on the lock screen",
-                                subtitle = "Allow full-screen alerts so calls can ring while the phone is locked",
-                                icon = Icons.Rounded.PhoneInTalk,
-                                iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
-                                iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
-                                chevron = true,
-                                onClick = { DeviceAccess.openFullScreen(context) },
-                            )
-                        }
-                        if (!access.unrestricted) {
-                            SettingRow(
-                                title = "Deliver in the background",
-                                subtitle = "Let Aird stay connected so messages and calls arrive instantly",
-                                icon = Icons.Rounded.BatteryChargingFull,
-                                iconContainer = MaterialTheme.colorScheme.tertiaryContainer,
-                                iconTint = MaterialTheme.colorScheme.onTertiaryContainer,
-                                chevron = true,
-                                onClick = { DeviceAccess.openBattery(context) },
-                            )
-                        }
-                    }
+            item(key = "reliability") {
+                SectionHeader("Reliability & background calls")
+                SegmentedGroup {
+                    SettingRow(
+                        title = "Ring on the lock screen",
+                        subtitle = if (access.fullScreen) "Allowed · Calls can ring while phone is locked" else "Tap to allow full-screen call alerts on lock screen",
+                        icon = Icons.Rounded.PhoneInTalk,
+                        iconContainer = if (access.fullScreen) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.tertiaryContainer,
+                        iconTint = if (access.fullScreen) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onTertiaryContainer,
+                        chevron = true,
+                        onClick = { DeviceAccess.openFullScreen(context) },
+                    )
+                    SettingRow(
+                        title = "Battery optimization for calls",
+                        subtitle = if (access.unrestricted) "Unrestricted · App can receive incoming calls in background" else "Optimized · Tap to remove battery restrictions so calls arrive instantly",
+                        icon = Icons.Rounded.BatteryChargingFull,
+                        iconContainer = if (access.unrestricted) MaterialTheme.colorScheme.surfaceContainerHighest else MaterialTheme.colorScheme.tertiaryContainer,
+                        iconTint = if (access.unrestricted) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onTertiaryContainer,
+                        chevron = true,
+                        onClick = { DeviceAccess.openBattery(context) },
+                    )
                 }
             }
             item(key = "privacy") {
@@ -390,16 +403,62 @@ private fun ChecklistPicker(onDismiss: () -> Unit, onPick: (String, String) -> U
     )
 }
 
-data class DeviceAccess(val notifications: Boolean, val fullScreen: Boolean, val unrestricted: Boolean) {
+data class DeviceAccess(
+    val notifications: Boolean,
+    val fullScreen: Boolean,
+    val unrestricted: Boolean,
+    val bubbles: Boolean,
+    val photos: PhotoGrant,
+) {
+    fun items(): List<AccessItem> = listOf(
+        AccessItem(AccessKind.Notifications, notifications),
+        AccessItem(AccessKind.FullScreen, fullScreen),
+        AccessItem(AccessKind.Battery, unrestricted),
+        AccessItem(AccessKind.Bubbles, bubbles),
+    )
+
     companion object {
+        private const val GUIDE = "access_guide_done"
+
         fun read(context: Context): DeviceAccess {
             val manager = context.getSystemService(NotificationManager::class.java)
             val power = context.getSystemService(PowerManager::class.java)
+            val bubbles = if (Build.VERSION.SDK_INT >= 31) manager?.areBubblesAllowed() == true else true
             return DeviceAccess(
-                notifications = manager?.areNotificationsEnabled() != false,
-                fullScreen = Build.VERSION.SDK_INT < 34 || manager?.canUseFullScreenIntent() != false,
-                unrestricted = power?.isIgnoringBatteryOptimizations(context.packageName) != false,
+                notifications = manager?.areNotificationsEnabled() == true,
+                fullScreen = Build.VERSION.SDK_INT < 34 || manager?.canUseFullScreenIntent() == true,
+                unrestricted = power?.isIgnoringBatteryOptimizations(context.packageName) == true,
+                bubbles = bubbles,
+                photos = photoGrant(context),
             )
+        }
+
+        fun guideDone(context: Context): Boolean =
+            context.getSharedPreferences("aird", Context.MODE_PRIVATE).getBoolean(GUIDE, false)
+
+        fun setGuideDone(context: Context) {
+            context.getSharedPreferences("aird", Context.MODE_PRIVATE).edit().putBoolean(GUIDE, true).apply()
+        }
+
+        fun photoGrant(context: Context): PhotoGrant {
+            fun granted(permission: String) =
+                ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+            return when {
+                Build.VERSION.SDK_INT >= 34 && granted(Manifest.permission.READ_MEDIA_IMAGES) -> PhotoGrant.All
+                Build.VERSION.SDK_INT >= 34 && granted(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) -> PhotoGrant.Partial
+                Build.VERSION.SDK_INT >= 33 && granted(Manifest.permission.READ_MEDIA_IMAGES) -> PhotoGrant.All
+                Build.VERSION.SDK_INT < 33 && granted(Manifest.permission.READ_EXTERNAL_STORAGE) -> PhotoGrant.All
+                else -> PhotoGrant.None
+            }
+        }
+
+        fun open(context: Context, kind: AccessKind) {
+            when (kind) {
+                AccessKind.Notifications -> openNotifications(context)
+                AccessKind.FullScreen -> openFullScreen(context)
+                AccessKind.Battery -> openBattery(context)
+                AccessKind.Bubbles -> openBubbles(context)
+            }
         }
 
         fun openNotifications(context: Context) = launch(
@@ -417,6 +476,25 @@ data class DeviceAccess(val notifications: Boolean, val fullScreen: Boolean, val
             context,
             Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}")),
         )
+
+        fun openBubbles(context: Context) {
+            val intent = if (Build.VERSION.SDK_INT >= 29) {
+                Intent(Settings.ACTION_APP_NOTIFICATION_BUBBLE_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            } else {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+            }
+            launch(context, intent)
+        }
+
+        fun photoPermissions(): Array<String> = when {
+            Build.VERSION.SDK_INT >= 34 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            )
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
 
         fun version(context: Context): String = try {
             context.packageManager.getPackageInfo(context.packageName, 0).versionName.orEmpty()

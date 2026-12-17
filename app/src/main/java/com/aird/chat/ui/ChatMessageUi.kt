@@ -7,6 +7,7 @@ import android.os.Build
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import android.widget.Toast
 import androidx.compose.foundation.background
@@ -35,6 +36,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Check
@@ -88,12 +90,14 @@ import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventTimeoutCancellationException
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
-import androidx.compose.ui.platform.LocalHapticFeedback
+import com.aird.designsystem.haptics.LocalAirdHaptics
+import com.aird.model.Option
+import com.aird.ui.OptionSheet
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.text.ClickableText
@@ -261,7 +265,10 @@ fun MessageRow(
         return
     }
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
+    val haptics = LocalAirdHaptics.current
+    val density = LocalDensity.current
+    val replyThreshold = with(density) { 72.dp.toPx() }
+    var crossed by remember(message.id) { mutableStateOf(false) }
     val reduced = LocalAirdReducedMotion.current
     val scope = rememberCoroutineScope()
     val locked = message.needsKey()
@@ -313,7 +320,7 @@ fun MessageRow(
             if (token != gesture) return@launch
             settling = true
             try {
-                settle.animateTo(0f, tween(220, easing = FastOutSlowInEasing))
+                settle.animateTo(0f, spring(dampingRatio = 0.72f, stiffness = 520f))
             } finally {
                 if (token == gesture) {
                     dragX = 0f
@@ -360,7 +367,7 @@ fun MessageRow(
                             if (onSelect != null) {
                                 onSelect()
                             } else {
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                haptics.longPress()
                                 sheetLocked = true
                                 menu = true
                             }
@@ -374,7 +381,16 @@ fun MessageRow(
                         onRetry = onRetry,
                         onUnlock = unlock,
                         onSelectTap = { onSelect?.invoke() },
-                        onDrag = { dragX = it },
+                        onDrag = { offset ->
+                            dragX = offset
+                            val passed = abs(offset) >= replyThreshold
+                            if (passed && !crossed) {
+                                crossed = true
+                                haptics.threshold()
+                            } else if (!passed) {
+                                crossed = false
+                            }
+                        },
                         onRelease = { offset, trigger ->
                             if (trigger) onReply()
                             dragX = offset
@@ -389,6 +405,14 @@ fun MessageRow(
                     ),
                 contentAlignment = if (mine) Alignment.CenterEnd else Alignment.CenterStart,
             ) {
+                if (abs(shown) > 4f) {
+                    Icon(
+                        Icons.AutoMirrored.Filled.Reply,
+                        contentDescription = null,
+                        tint = if (abs(shown) >= replyThreshold) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.align(if (shown > 0) Alignment.CenterStart else Alignment.CenterEnd).padding(horizontal = 6.dp),
+                    )
+                }
                 CompositionLocalProvider(LocalBubbleGestures provides bubbleGestures) {
                     if (message.sticker()) {
                         Text(
@@ -413,122 +437,90 @@ fun MessageRow(
                     }
                 }
                 if (menu) {
-                    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-                    ModalBottomSheet(
-                        onDismissRequest = {
-                            if (sheetLocked) return@ModalBottomSheet
+                    val actions = buildList {
+                        add(Option("reply", "Reply"))
+                        add(Option("copy", "Copy"))
+                        add(Option("forward", "Forward"))
+                        add(Option("pin", if (pinned) "Unpin" else "Pin"))
+                        add(Option("select", "Select"))
+                        if (canEdit) add(Option("edit", "Edit"))
+                        if (message.attachments.isNotEmpty()) {
+                            add(Option("save", "Save"))
+                            add(Option("share", "Share"))
+                        }
+                        add(Option("delete", "Delete", destructive = true))
+                    }
+                    OptionSheet(
+                        title = message.sender.ifBlank { "Message" },
+                        options = if (showEmojiPicker) emptyList() else actions,
+                        onDismiss = {
+                            if (sheetLocked) return@OptionSheet
                             menu = false
                             showEmojiPicker = false
                         },
-                        sheetState = sheetState,
-                    ) {
-                        Row(
-                            Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            Surface(
-                                shape = RoundedCornerShape(28.dp),
-                                color = MaterialTheme.colorScheme.surfaceVariant,
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) {
-                                    Reactions.forEach { emoji ->
-                                        val shown = EmojiPreferences.applySkinTone(emoji, context)
-                                        Text(
-                                            shown,
-                                            fontSize = 22.sp,
-                                            modifier = Modifier
-                                                .clip(CircleShape)
-                                                .clickable {
-                                                    menu = false
-                                                    showEmojiPicker = false
-                                                    onReact(shown)
-                                                }
-                                                .padding(horizontal = 6.dp, vertical = 8.dp),
-                                        )
+                        header = {
+                            if (showEmojiPicker) {
+                                EmojiPanel(
+                                    modifier = Modifier.fillMaxWidth().height(320.dp),
+                                    onPick = { emoji ->
+                                        showEmojiPicker = false
+                                        menu = false
+                                        onReact(emoji)
+                                    },
+                                )
+                            } else {
+                                Row(
+                                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                ) {
+                                    Surface(shape = RoundedCornerShape(28.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
+                                        Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)) {
+                                            Reactions.forEach { emoji ->
+                                                val shown = EmojiPreferences.applySkinTone(emoji, context)
+                                                Text(
+                                                    shown,
+                                                    fontSize = 22.sp,
+                                                    modifier = Modifier
+                                                        .clip(CircleShape)
+                                                        .clickable {
+                                                            menu = false
+                                                            showEmojiPicker = false
+                                                            onReact(shown)
+                                                        }
+                                                        .padding(horizontal = 6.dp, vertical = 8.dp),
+                                                )
+                                            }
+                                            IconButton(onClick = { showEmojiPicker = true }, modifier = Modifier.size(36.dp)) {
+                                                Icon(Icons.Default.Add, contentDescription = "More reactions")
+                                            }
+                                        }
                                     }
-                                    IconButton(onClick = { showEmojiPicker = !showEmojiPicker }, modifier = Modifier.size(36.dp)) {
-                                        Icon(
-                                            if (showEmojiPicker) Icons.Default.Close else Icons.Default.Add,
-                                            contentDescription = if (showEmojiPicker) "Close emoji" else "More reactions",
-                                        )
-                                    }
                                 }
                             }
-                        }
-                        if (showEmojiPicker) {
-                            EmojiPanel(
-                                modifier = Modifier.fillMaxWidth().height(320.dp),
-                                onPick = { emoji ->
-                                    showEmojiPicker = false
-                                    menu = false
-                                    onReact(emoji)
-                                },
-                            )
-                        }
-                        if (!showEmojiPicker) {
-                        SheetAction("Reply") { menu = false; onReply() }
-                        SheetAction("Copy") {
+                        },
+                        onPick = { action ->
                             menu = false
-                            val clipboard = context.getSystemService(ClipboardManager::class.java)
-                            clipboard.setPrimaryClip(ClipData.newPlainText("message", message.body))
-                        }
-                        if (message.body.isNotBlank() && (!message.e2e || message.decryptOk) &&
-                            !message.body.equals("Encrypted message", true)
-                        ) {
-                            SheetAction("Share") {
-                                menu = false
-                                sharePlainText(context, message.body)
-                            }
-                        }
-                        SheetAction("Forward") {
-                            menu = false
-                            if (onStartSelect != null) onStartSelect() else onForward()
-                        }
-                        if (canEdit) SheetAction("Edit") { menu = false; editing = true }
-                        SheetAction("Delete") {
-                            menu = false
-                            if (onStartSelect != null) onStartSelect() else confirmDelete = true
-                        }
-                        if (message.attachments.size > 1) {
-                            MultiFileActions(
-                                messageId = message.id,
-                                files = message.attachments,
-                                canShare = !message.e2e || message.decryptOk,
-                                onSave = { chosen -> menu = false; onSave(chosen) },
-                                onClose = { menu = false },
-                            )
-                        } else if (message.attachments.isNotEmpty()) {
-                            val attachment = message.attachments.first()
-                            SheetAction("Save in app") {
-                                menu = false
-                                scope.launch { downloadChatAttachment(context, message.id, attachment) }
-                            }
-                            SheetAction("Save to device") {
-                                menu = false
-                                scope.launch { saveChatAttachmentToDevice(context, message.id, attachment) }
-                            }
-                            SheetAction("Open") {
-                                menu = false
-                                scope.launch { openChatAttachment(context, message.id, attachment) }
-                            }
-                            if (!message.e2e || message.decryptOk) {
-                                SheetAction("Share") {
-                                    menu = false
-                                    scope.launch { shareChatAttachment(context, message.id, attachment) }
+                            when (action.id) {
+                                "reply" -> onReply()
+                                "copy" -> {
+                                    val clipboard = context.getSystemService(ClipboardManager::class.java)
+                                    clipboard.setPrimaryClip(ClipData.newPlainText("message", message.body))
                                 }
-                            }
-                            if (attachment.shareUrl.isNotBlank()) {
-                                SheetAction("Open in Aird") {
-                                    menu = false
-                                    openAirdShareInBrowser(context, attachment.shareUrl)
+                                "forward" -> onForward()
+                                "pin" -> onPin()
+                                "select" -> onStartSelect?.invoke()
+                                "edit" -> editing = true
+                                "save" -> onSave(message.attachments)
+                                "share" -> {
+                                    val attachment = message.attachments.firstOrNull()
+                                    if (attachment != null) scope.launch { shareChatAttachment(context, message.id, attachment) }
+                                    else sharePlainText(context, message.body)
                                 }
+                                "delete" -> confirmDelete = true
                             }
-                            SheetAction("Save to Aird") { menu = false; onSave(listOf(attachment)) }
-                        }
-                        SheetAction(if (pinned) "Unpin" else "Pin") { menu = false; onPin() }
-                        }
-                    }
+                        },
+                    )
                 }
             }
             if (message.reactions.isNotEmpty()) {

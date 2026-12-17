@@ -1,10 +1,18 @@
 package com.aird.auth
 
-import android.content.ActivityNotFoundException
+import android.app.Activity
 import android.content.Context
 import android.net.Uri
-import androidx.browser.customtabs.CustomTabsIntent
+import androidx.credentials.CreatePublicKeyCredentialRequest
+import androidx.credentials.CreatePublicKeyCredentialResponse
+import androidx.credentials.CredentialManager
+import androidx.credentials.GetCredentialRequest
+import androidx.credentials.GetPublicKeyCredentialOption
+import androidx.credentials.PublicKeyCredential
+import androidx.credentials.exceptions.CreateCredentialCancellationException
+import androidx.credentials.exceptions.GetCredentialCancellationException
 import com.aird.ServerStore
+import com.aird.model.SignInStep
 import com.aird.session.Session
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -91,6 +99,7 @@ object AuthFlow {
     private const val KEY_PENDING_AT = "pending_at"
     private const val PENDING_MAX_AGE_MS = 15 * 60_000L
     private const val REFRESH_EARLY_MS = 60_000L
+    private const val AUTH_FAILED = "Failed to authenticate."
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
@@ -106,6 +115,18 @@ object AuthFlow {
 
     private val _state = MutableStateFlow<SignInState>(SignInState.Idle)
     val state: StateFlow<SignInState> = _state
+    private val _step = MutableStateFlow<SignInStep?>(null)
+    val step: StateFlow<SignInStep?> = _step
+    private val _busy = MutableStateFlow(false)
+    val busy: StateFlow<Boolean> = _busy
+    private val _enrolling = MutableStateFlow(false)
+    val enrolling: StateFlow<Boolean> = _enrolling
+    private val _notice = MutableStateFlow("")
+    val notice: StateFlow<String> = _notice
+    private var autoPosted = false
+    /** Password from the combined submit, used only if Authentik still returns a password stage. */
+    private var pendingPassword: String? = null
+    private var passwordAutoPosted = false
 
     /** No cookies and no token interceptor: only for talking to Authentik itself. */
     private val plain: OkHttpClient = OkHttpClient.Builder()
@@ -125,20 +146,28 @@ object AuthFlow {
     }
 
     /**
-     * Opens the browser sign-in. Returns false when the server has no app sign-in
-     * (an older Aird), so the caller can say so.
+     * Starts Authentik's flow in the app. Returns false when the server has no app sign-in.
      */
     suspend fun begin(activity: Context, server: String): Boolean {
         remember(activity)
+        autoPosted = false
+        pendingPassword = null
+        passwordAutoPosted = false
+        _enrolling.value = false
+        _notice.value = ""
+        _busy.value = true
         _state.value = SignInState.Opening
         val endpoints = when (val found = discover(server)) {
             is Discovery.Found -> found.endpoints
             Discovery.Missing -> {
+                _busy.value = false
                 _state.value = SignInState.Idle
+                _step.value = null
                 return false
             }
             Discovery.Unreachable -> {
-                _state.value = SignInState.Failed("Could not reach $server. Check the address and your connection.")
+                _busy.value = false
+                fail("Could not reach $server. Check the address and your connection.")
                 return true
             }
         }
@@ -158,30 +187,238 @@ object AuthFlow {
             Pkce.challenge(verifier),
             forceLogin = prefs.getBoolean(KEY_FORCE_LOGIN, false),
         )
-        withContext(Dispatchers.Main) {
-            try {
-                CustomTabsIntent.Builder()
-                    .setShowTitle(true)
-                    .build()
-                    .launchUrl(activity, Uri.parse(url))
-                _state.value = SignInState.Waiting
-            } catch (_: ActivityNotFoundException) {
-                clearPending(activity)
-                _state.value = SignInState.Failed("Sign-in needs a web browser. Install or turn on Chrome, then try again.")
-            }
-        }
+        FlowSession.prepare(activity, fresh = true)
+        val challenge = withContext(Dispatchers.IO) { FlowSession.open(url) }
+        _busy.value = false
+        _state.value = SignInState.Waiting
+        show(activity, challenge)
         return true
     }
 
-    /** The app is in front again. If the browser was closed before signing in, say so. */
-    fun returnedToApp() {
-        if (_state.value == SignInState.Waiting) {
-            _state.value = SignInState.Failed("Sign-in was not finished. Tap Try again.")
+    suspend fun beginEnrollment(context: Context) {
+        remember(context)
+        autoPosted = false
+        pendingPassword = null
+        passwordAutoPosted = false
+        _enrolling.value = true
+        _notice.value = ""
+        _busy.value = true
+        FlowSession.prepare(context, fresh = false)
+        val server = ServerStore.get(context).trimEnd('/')
+        val url = "$server/api/v3/flows/executor/default-authenticator-webauthn-setup/"
+        val challenge = withContext(Dispatchers.IO) { FlowSession.open(url, stopNonAppRedirect = true) }
+        _busy.value = false
+        show(context, challenge)
+    }
+
+    fun cancelEnrollment() {
+        pendingPassword = null
+        passwordAutoPosted = false
+        _enrolling.value = false
+        _step.value = null
+        _notice.value = ""
+        _busy.value = false
+    }
+
+    /** One identification request carrying the username and password together. */
+    suspend fun submitCredentials(context: Context, uid: String, password: String) {
+        val name = uid.trim()
+        if (name.isEmpty()) {
+            _notice.value = "Enter a username."
+            return
+        }
+        if (password.isEmpty()) {
+            _notice.value = "Enter a password."
+            return
+        }
+        pendingPassword = password
+        passwordAutoPosted = false
+        submit(context, JSONObject().put("uid_field", name).put("password", password))
+    }
+
+    suspend fun submitPassword(context: Context, password: String) {
+        submit(context, JSONObject().put("password", password))
+    }
+
+    suspend fun submitCode(context: Context, code: String) {
+        submit(context, JSONObject().put("code", code.trim()))
+    }
+
+    fun useCodeInstead() {
+        val current = _step.value as? SignInStep.Passkey ?: return
+        if (current.allowCode) _step.value = SignInStep.Code
+    }
+
+    suspend fun submitPasskey(activity: Activity) {
+        val current = _step.value as? SignInStep.Passkey ?: return
+        _busy.value = true
+        _notice.value = ""
+        val json = try {
+            withContext(Dispatchers.Main) {
+                val manager = CredentialManager.create(activity)
+                if (current.create) {
+                    val response = manager.createCredential(activity, CreatePublicKeyCredentialRequest(current.requestJson))
+                    (response as CreatePublicKeyCredentialResponse).registrationResponseJson
+                } else {
+                    val result = manager.getCredential(
+                        activity,
+                        GetCredentialRequest(listOf(GetPublicKeyCredentialOption(current.requestJson))),
+                    )
+                    (result.credential as PublicKeyCredential).authenticationResponseJson
+                }
+            }
+        } catch (_: GetCredentialCancellationException) {
+            _busy.value = false
+            _notice.value = "Passkey was cancelled."
+            return
+        } catch (_: CreateCredentialCancellationException) {
+            _busy.value = false
+            _notice.value = "Passkey was cancelled."
+            return
+        } catch (_: Exception) {
+            _busy.value = false
+            _notice.value = "This device could not use a passkey."
+            return
+        }
+        if (json.isBlank()) {
+            _busy.value = false
+            _notice.value = "Passkey was cancelled."
+            return
+        }
+        val parsed = try {
+            JSONObject(json)
+        } catch (_: Exception) {
+            _busy.value = false
+            _notice.value = "Passkey was not accepted."
+            return
+        }
+        val body = if (current.create) JSONObject().put("response", parsed) else JSONObject().put("webauthn", parsed)
+        submit(activity, body)
+    }
+
+    private suspend fun submit(context: Context, body: JSONObject) {
+        remember(context)
+        _busy.value = true
+        _notice.value = ""
+        val challenge = withContext(Dispatchers.IO) {
+            FlowSession.submit(body, stopNonAppRedirect = _enrolling.value)
+        }
+        if (challenge is Challenge.Stage &&
+            challenge.component == "ak-stage-password" &&
+            !passwordAutoPosted &&
+            !pendingPassword.isNullOrEmpty() &&
+            errorText(challenge.body).isNullOrBlank()
+        ) {
+            val saved = pendingPassword.orEmpty()
+            pendingPassword = null
+            passwordAutoPosted = true
+            submit(context, JSONObject().put("password", saved))
+            return
+        }
+        _busy.value = false
+        when (challenge) {
+            is Challenge.Rejected -> _notice.value = credentialNotice(challenge.message)
+            else -> show(context, challenge)
         }
     }
 
+    private fun show(context: Context, challenge: Challenge) {
+        when (challenge) {
+            is Challenge.Failed -> {
+                if (_enrolling.value) _notice.value = challenge.message
+                fail(challenge.message)
+            }
+            is Challenge.Rejected -> _notice.value = credentialNotice(challenge.message)
+            is Challenge.Done -> {
+                pendingPassword = null
+                passwordAutoPosted = false
+                FlowSession.persist(context)
+                _enrolling.value = false
+                _step.value = null
+                _notice.value = "Passkey saved."
+                _busy.value = false
+            }
+            is Challenge.AppRedirect -> {
+                pendingPassword = null
+                passwordAutoPosted = false
+                _step.value = SignInStep.Redirect(Uri.parse(challenge.uri).getQueryParameter("code").orEmpty())
+                onRedirect(context, Uri.parse(challenge.uri))
+            }
+            is Challenge.Stage -> {
+                if (challenge.component == "ak-stage-user-login" && !autoPosted) {
+                    autoPosted = true
+                    pendingPassword = null
+                    passwordAutoPosted = false
+                    scope.launch { submit(context, JSONObject()) }
+                    return
+                }
+                autoPosted = false
+                val fieldError = errorText(challenge.body)
+                val credentials = challenge.component == "ak-stage-identification" || challenge.component == "ak-stage-password"
+                if (!fieldError.isNullOrBlank()) {
+                    _notice.value = if (credentials) AUTH_FAILED else fieldError
+                } else if (challenge.component == "ak-stage-password" && passwordAutoPosted) {
+                    _notice.value = AUTH_FAILED
+                }
+                val suppressPasswordForm = passwordAutoPosted
+                _step.value = when (challenge.component) {
+                    "ak-stage-identification" -> SignInStep.Identify
+                    "ak-stage-password" -> if (suppressPasswordForm) SignInStep.Identify else SignInStep.Password
+                    "ak-stage-authenticator-validate" -> {
+                        val request = passkeyRequest(challenge.body)
+                        when {
+                            request != null -> SignInStep.Passkey(request, create = false, allowCode = hasAuthenticatorCode(challenge.body))
+                            hasAuthenticatorCode(challenge.body) -> SignInStep.Code
+                            else -> SignInStep.Failed("This sign-in step is not available in the app.")
+                        }
+                    }
+                    "ak-stage-authenticator-webauthn" -> {
+                        val request = passkeyRequest(challenge.body)
+                        if (request == null) SignInStep.Failed("Passkey setup did not start.")
+                        else SignInStep.Passkey(request, create = true)
+                    }
+                    else -> SignInStep.Failed("This sign-in step is not available in the app.")
+                }
+                pendingPassword = null
+                if (challenge.component != "ak-stage-password") passwordAutoPosted = false
+                if (_step.value is SignInStep.Failed) {
+                    _state.value = SignInState.Failed((_step.value as SignInStep.Failed).message)
+                }
+            }
+        }
+    }
+
+    /** One message for a bad username/password pair. Never says whether the account exists. */
+    private fun credentialNotice(message: String): String {
+        if (_step.value == SignInStep.Identify || _step.value == SignInStep.Password || passwordAutoPosted) {
+            return AUTH_FAILED
+        }
+        val bare = message.trim().trimEnd('.')
+        val leaks = bare.equals("Failed to authenticate", ignoreCase = true) ||
+            bare.equals("Invalid password", ignoreCase = true) ||
+            message.contains("no account", ignoreCase = true) ||
+            message.contains("account matches", ignoreCase = true) ||
+            message.contains("does not exist", ignoreCase = true) ||
+            message.contains("doesn't exist", ignoreCase = true) ||
+            message.contains("unknown user", ignoreCase = true) ||
+            message.contains("user not found", ignoreCase = true)
+        return if (leaks) AUTH_FAILED else message
+    }
+
+    private fun fail(message: String) {
+        pendingPassword = null
+        passwordAutoPosted = false
+        _state.value = SignInState.Failed(message)
+        _step.value = SignInStep.Failed(message)
+        _busy.value = false
+    }
+
+    /** The app is in front again. If the browser was closed before signing in, say so. */
+    fun returnedToApp() = Unit
+
     fun clearMessage() {
         if (_state.value is SignInState.Failed) _state.value = SignInState.Idle
+        _notice.value = ""
     }
 
     /** The browser's answer, handed over by [OAuthRedirectActivity]. */
@@ -236,9 +473,13 @@ object AuthFlow {
         }
         saveTokens(context, Tokens(server, access, json.optString("refresh_token"), expiry(json), endpoints))
         prefs(context).edit().putBoolean(KEY_FORCE_LOGIN, false).apply()
+        FlowSession.persist(context)
         ServerStore.set(context, server)
         if (Session.probe(context)) {
             _state.value = SignInState.Idle
+            _step.value = null
+            _enrolling.value = false
+            _busy.value = false
             return
         }
         // Authentik let this account in, but Aird did not open a session for it.
@@ -278,8 +519,14 @@ object AuthFlow {
         val current = tokens(context)
         clearTokens(context)
         clearPending(context)
+        pendingPassword = null
+        passwordAutoPosted = false
+        FlowSession.clear(context)
         prefs(context).edit().putBoolean(KEY_FORCE_LOGIN, true).apply()
         _state.value = SignInState.Idle
+        _step.value = null
+        _enrolling.value = false
+        _notice.value = ""
         val revoke = current?.endpoints?.revoke.orEmpty()
         if (current == null || revoke.isEmpty()) return
         scope.launch {

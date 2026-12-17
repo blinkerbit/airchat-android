@@ -262,6 +262,11 @@ object CollabRepository {
         if (!response.ok) throw CollabException(response.json().optString("error", "Could not remove the group"))
     }
 
+    suspend fun deleteList(context: Context, listId: String) {
+        val response = AirdHttp.send(context, "/api/lists/$listId", "DELETE", JSONObject())
+        if (!response.ok) throw CollabException(response.json().optString("error", "Could not delete the list"))
+    }
+
     suspend fun renameGroup(context: Context, groupId: String, name: String) {
         val clean = name.trim()
         if (clean.isEmpty()) throw CollabException("Add a group name.")

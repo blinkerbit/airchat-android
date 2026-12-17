@@ -44,6 +44,12 @@ object AppLock {
         _locked.value = false
     }
 
+    @Volatile private var lockPausedUntil: Long = 0L
+
+    fun pauseLocking(durationMs: Long = 30_000L) {
+        lockPausedUntil = System.currentTimeMillis() + durationMs
+    }
+
     fun unlock() {
         _locked.value = false
         dismissPrompt()
@@ -52,6 +58,7 @@ object AppLock {
     fun lockIfIdle() {
         if (!Session.signedIn.value) return
         if (callActive()) return
+        if (System.currentTimeMillis() < lockPausedUntil) return
         _locked.value = true
     }
 

@@ -9,11 +9,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.expandVertically
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -103,9 +98,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import com.aird.designsystem.haptics.LocalAirdHaptics
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -128,8 +122,9 @@ import com.aird.chat.data.FileOp
 import com.aird.chat.data.TagCatalog
 import com.aird.chat.model.Conversation
 import com.aird.chat.model.ChatAttachment
+import com.aird.designsystem.haptics.LocalAirdHaptics
+import com.aird.designsystem.motion.AirdMotion
 import com.aird.ui.LocalAirdReducedMotion
-import com.aird.ui.airdPush
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -167,7 +162,8 @@ fun AirdFilesScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val haptic = LocalHapticFeedback.current
+    val haptic = LocalAirdHaptics.current
+    val haptics = LocalAirdHaptics.current
     val reduced = LocalAirdReducedMotion.current
     var folder by remember { mutableStateOf(normalizePath(startPath)) }
     var tag by remember { mutableStateOf<String?>(null) }
@@ -364,6 +360,11 @@ fun AirdFilesScreen(
 
     suspend fun finish(op: FileOp, okText: String) {
         notice = if (op.ok) okText else op.message
+        if (op.ok) {
+            if (okText.isNotEmpty()) haptics.confirm()
+        } else if (op.message.isNotEmpty() && op.message != "cancelled") {
+            haptics.reject()
+        }
         if (op.ok) {
             catalog = FilesRepository.tagCatalog(context)
             reload += 1
@@ -573,8 +574,8 @@ fun AirdFilesScreen(
             }
             AnimatedVisibility(
                 visible = searchOpen,
-                enter = if (reduced) fadeIn(tween(120)) else expandVertically(tween(180)) + fadeIn(tween(140)),
-                exit = if (reduced) fadeOut(tween(80)) else shrinkVertically(tween(140)) + fadeOut(tween(100)),
+                enter = AirdMotion.reveal(reduced),
+                exit = AirdMotion.hide(reduced),
             ) {
                 OutlinedTextField(
                     value = query,
@@ -642,7 +643,7 @@ fun AirdFilesScreen(
             HorizontalDivider()
             AnimatedContent(
                 targetState = place,
-                transitionSpec = { airdPush(forward, reduced) },
+                transitionSpec = { with(AirdMotion) { slide(forward, reduced) } },
                 label = "files",
             ) { current ->
                 FileList(
@@ -654,6 +655,7 @@ fun AirdFilesScreen(
                     opening = opening,
                     managing = managing,
                     onClick = { entry ->
+                        haptics.lightTick()
                         if (placing != null) {
                             if (entry.dir) openFolder(entry.path, true)
                             return@FileList
@@ -686,8 +688,8 @@ fun AirdFilesScreen(
                     },
                     onLongClick = { entry ->
                         if (placing != null) return@FileList
-                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                        toggle(entry)
+                        haptic.longPress()
+                        if (managing) menuEntry = entry else toggle(entry)
                     },
                     onMore = { menuEntry = it },
                 )
@@ -854,77 +856,80 @@ fun AirdFilesScreen(
     }
     val menu = menuEntry
     if (menu != null) {
-        ModalBottomSheet(onDismissRequest = { menuEntry = null }) {
-            ListItem(
-                headlineContent = { Text(menu.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                supportingContent = { Text(menu.path.ifBlank { "Home" }, maxLines = 1, overflow = TextOverflow.Ellipsis) },
-            )
-            if (!menu.dir) {
-                SheetRow("Open", Icons.AutoMirrored.Filled.InsertDriveFile) {
-                    menuEntry = null
-                    opening = menu.path
-                    scope.launch {
-                        try {
-                            openChatAttachment(
-                                context,
-                                browseMessageId(menu.path),
-                                ChatAttachment(menu.name.ifBlank { "file" }, downloadUrl(menu.path), "file", 0),
-                            )
-                        } finally {
-                            if (opening == menu.path) opening = ""
-                        }
-                    }
-                }
-            }
+        val starred = menu.path.trim('/') in favorites
+        val folder = menu.path.substringBeforeLast('/', "").ifBlank { "Home" }
+        val options = buildList {
+            add(com.aird.model.Option("open", "Open"))
             if (managing) {
-                SheetRow("Rename", Icons.Outlined.Edit) {
-                    menuEntry = null
-                    draft = menu.name
-                    dialog = FilesDialog.Rename(menu)
-                }
-                SheetRow("Move", Icons.AutoMirrored.Filled.DriveFileMove) {
-                    menuEntry = null
-                    beginPlace(listOf(menu), true)
-                }
-                SheetRow("Copy", Icons.Outlined.ContentCopy) {
-                    menuEntry = null
-                    beginPlace(listOf(menu), false)
-                }
-                if (menu.dir) {
-                    SheetRow("Upload here", Icons.Outlined.FileUpload) {
-                        menuEntry = null
-                        uploadDest = menu.path
-                        uploadChooser = true
-                    }
-                }
-                SheetRow("Share in chat", Icons.Outlined.Share) {
-                    menuEntry = null
-                    shareWith = listOf(menu)
-                }
-                SheetRow("Share link", Icons.Outlined.Link) {
-                    menuEntry = null
-                    shareLinkPaths = listOf(menu.path)
-                }
-                val starred = menu.path.trim('/') in favorites
-                SheetRow(if (starred) "Remove favorite" else "Favorite", Icons.Outlined.Star) {
-                    val path = menu.path
-                    menuEntry = null
-                    scope.launch {
-                        FavoritesStore.toggle(context, path)
-                        favTick++
-                    }
-                }
-                SheetRow("Tags", Icons.AutoMirrored.Outlined.Label) {
-                    menuEntry = null
-                    draft = ""
-                    dialog = FilesDialog.Tag(listOf(menu))
-                }
-                SheetRow("Delete", Icons.Outlined.Delete) {
-                    menuEntry = null
-                    dialog = FilesDialog.Delete(listOf(menu))
-                }
+                add(com.aird.model.Option("rename", "Rename"))
+                add(com.aird.model.Option("move", "Move"))
+                add(com.aird.model.Option("copy", "Copy"))
+                add(com.aird.model.Option("share", "Share in chat"))
+                add(com.aird.model.Option("link", "Share link"))
+                add(com.aird.model.Option("favorite", "Favorite", selected = starred))
+                add(com.aird.model.Option("tags", "Tags"))
+                if (menu.dir) add(com.aird.model.Option("upload", "Upload here"))
+                add(com.aird.model.Option("delete", "Delete", destructive = true))
             }
         }
+        com.aird.ui.OptionSheet(
+            title = menu.name.ifBlank { "File" },
+            options = options,
+            onDismiss = { menuEntry = null },
+            header = {
+                Text(
+                    folder,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                )
+            },
+            onPick = { option ->
+                val picked = menu
+                menuEntry = null
+                when (option.id) {
+                    "open" -> if (picked.dir) {
+                        openFolder(picked.path, true)
+                    } else {
+                        opening = picked.path
+                        scope.launch {
+                            try {
+                                openChatAttachment(
+                                    context,
+                                    browseMessageId(picked.path),
+                                    ChatAttachment(picked.name.ifBlank { "file" }, downloadUrl(picked.path), "file", 0),
+                                )
+                            } finally {
+                                if (opening == picked.path) opening = ""
+                            }
+                        }
+                    }
+                    "rename" -> {
+                        draft = picked.name
+                        dialog = FilesDialog.Rename(picked)
+                    }
+                    "move" -> beginPlace(listOf(picked), true)
+                    "copy" -> beginPlace(listOf(picked), false)
+                    "upload" -> {
+                        uploadDest = picked.path
+                        uploadChooser = true
+                    }
+                    "share" -> shareWith = listOf(picked)
+                    "link" -> shareLinkPaths = listOf(picked.path)
+                    "favorite" -> scope.launch {
+                        FavoritesStore.toggle(context, picked.path)
+                        favTick++
+                    }
+                    "tags" -> {
+                        draft = ""
+                        dialog = FilesDialog.Tag(listOf(picked))
+                    }
+                    "delete" -> dialog = FilesDialog.Delete(listOf(picked))
+                }
+            },
+        )
     }
 }
 
@@ -958,10 +963,7 @@ private fun FilesBar(
     if (mode == "none") return
     AnimatedContent(
         targetState = mode,
-        transitionSpec = {
-            if (reduced) fadeIn(tween(100)) togetherWith fadeOut(tween(80))
-            else (fadeIn(tween(140)) + expandVertically()) togetherWith (fadeOut(tween(100)) + shrinkVertically())
-        },
+        transitionSpec = { AirdMotion.reveal(reduced) togetherWith AirdMotion.hide(reduced) },
         label = "filesBar",
     ) { current ->
         Row(

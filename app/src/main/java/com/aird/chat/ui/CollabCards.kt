@@ -193,7 +193,26 @@ private fun CollabSurface(
         }
         val me by Session.username.collectAsState()
         val mine = artifact.organizer.equals(me, true)
-        val frozen = !expanded && !artifact.active && (artifact is PollArtifact || artifact is MeetArtifact)
+        if (!expanded && artifact is MeetArtifact) {
+            val meet = artifact
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(MaterialTheme.colorScheme.surfaceContainer)
+                    .padding(16.dp),
+            ) {
+                Text(meet.heading.ifBlank { fallback }, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
+                if (meet.live) {
+                    MeetBody(meet, MaterialTheme.colorScheme.onSurface, MaterialTheme.colorScheme.primary, onPrimary = false)
+                } else {
+                    Text("This meeting has ended.", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(top = 8.dp))
+                }
+            }
+            return
+        }
+        val frozen = !expanded && !artifact.active && artifact is PollArtifact
         Text(collabKindLabel(artifact.type).uppercase(), color = accent, fontSize = 11.sp, fontWeight = FontWeight.Bold)
         Text(artifact.heading.ifBlank { fallback }, color = fg, fontWeight = FontWeight.SemiBold, fontSize = 16.sp)
         Text(artifact.meta(), color = muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 6.dp))
@@ -446,21 +465,19 @@ private fun MeetBody(meet: MeetArtifact, fg: Color, accent: Color, onPrimary: Bo
     val me by Session.username.collectAsState()
     if (meet.live && !locked) {
         MeetJoinButton(meet, onPrimary)
-    } else if (!meet.live) {
-        Text("This meeting has ended.", color = fg.copy(alpha = 0.75f), fontSize = 13.sp)
-    }
-    if (!locked) {
-        Row {
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
             TextButton(onClick = {
                 val path = meet.joinPath.ifBlank { "/meet/${meet.slug}" }
                 copyText(context, "Meeting link", AirdHttp.absolute(context, path))
                 copied = "Link copied"
             }) { Text("Copy link", color = accent) }
+            if (meet.organizer.equals(me, true)) {
+                TextButton(onClick = { confirmEnd = true }) { Text("End meeting", color = MaterialTheme.colorScheme.error) }
+            }
         }
-        if (copied.isNotBlank()) Text(copied, color = fg.copy(alpha = 0.7f), fontSize = 12.sp)
-        if (meet.organizer.equals(me, true) && meet.live) {
-            TextButton(onClick = { confirmEnd = true }) { Text("End meeting", color = MaterialTheme.colorScheme.error) }
-        }
+        if (copied.isNotBlank()) Text(copied, color = fg.copy(alpha = 0.7f), style = MaterialTheme.typography.bodySmall)
+    } else if (!meet.live) {
+        Text("This meeting has ended.", color = fg, style = MaterialTheme.typography.bodyMedium)
     }
     if (confirmEnd) {
         AlertDialog(
@@ -506,7 +523,7 @@ private fun MeetJoinButton(meet: MeetArtifact, onPrimary: Boolean) {
             }
             if (need.isEmpty()) start() else permission.launch(need.toTypedArray())
         },
-        modifier = Modifier.padding(top = 4.dp),
+        modifier = Modifier.fillMaxWidth().padding(top = 8.dp).height(52.dp),
         colors = if (onPrimary) {
             ButtonDefaults.buttonColors(containerColor = Color.White, contentColor = MaterialTheme.colorScheme.primary)
         } else {

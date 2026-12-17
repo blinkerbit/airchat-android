@@ -12,7 +12,7 @@ import kotlinx.coroutines.launch
 class MarkAsReadReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         val conversationId = intent.getStringExtra(KEY_CONVERSATION_ID) ?: return
-        ChatNotifier.cancel(context, conversationId)
+        ChatNotifier.clearUnread(context, conversationId)
         val messageId = intent.getStringExtra(KEY_MESSAGE_ID).orEmpty()
         if (messageId.isEmpty()) {
             val open = InternalLaunch.stamp(context, Intent(context, MainActivity::class.java).apply {

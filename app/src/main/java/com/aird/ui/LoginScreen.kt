@@ -24,6 +24,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -43,27 +44,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.aird.ServerStore
 import com.aird.auth.AuthFlow
 import com.aird.auth.SignInState
+import com.aird.model.SignInStep
 import com.aird.designsystem.components.Avatar
 import com.aird.designsystem.theme.LocalAirdColors
 import com.aird.designsystem.theme.Spacing
 import com.aird.discovery.DiscoveryManager
 import kotlinx.coroutines.launch
 
-/**
- * Sign-in opens the server's Authentik in the browser (a Custom Tab), where passkeys and
- * saved passwords work, and comes back through [AuthFlow]. There is no in-app web sign-in.
- */
+/** In-app Authentik steps. The server field stays; the current step replaces the button area. */
 @OptIn(ExperimentalMaterial3ExpressiveApi::class, ExperimentalLayoutApi::class)
 @Composable
 fun LoginScreen() {
@@ -73,27 +74,19 @@ fun LoginScreen() {
     var server by remember { mutableStateOf(ServerStore.get(context)) }
     var error by remember { mutableStateOf("") }
     val state by AuthFlow.state.collectAsStateWithLifecycle()
+    val step by AuthFlow.step.collectAsStateWithLifecycle()
+    val busy by AuthFlow.busy.collectAsStateWithLifecycle()
+    val notice by AuthFlow.notice.collectAsStateWithLifecycle()
     val hosts by DiscoveryManager.hosts.collectAsStateWithLifecycle()
+    val working = busy || state == SignInState.Opening || state == SignInState.Finishing
 
     DisposableEffect(Unit) {
         DiscoveryManager.onResume(context)
         onDispose { DiscoveryManager.onPause() }
     }
 
-    // Back from the browser: if sign-in was not finished there, say so.
-    LifecycleResumeEffect(Unit) {
-        AuthFlow.returnedToApp()
-        onPauseOrDispose { }
-    }
-
-    val busy = state == SignInState.Opening || state == SignInState.Finishing
-    val message = error.ifEmpty { (state as? SignInState.Failed)?.message.orEmpty() }
-    val label = when (state) {
-        SignInState.Opening -> "Opening sign-in…"
-        SignInState.Finishing -> "Finishing sign-in…"
-        SignInState.Waiting -> "Open sign-in again"
-        is SignInState.Failed -> "Try again"
-        SignInState.Idle -> "Sign in"
+    val message = error.ifEmpty {
+        notice.ifEmpty { (step as? SignInStep.Failed)?.message ?: (state as? SignInState.Failed)?.message.orEmpty() }
     }
 
     fun pick(value: String) {
@@ -103,7 +96,7 @@ fun LoginScreen() {
     }
 
     fun signIn() {
-        if (busy) return
+        if (working) return
         val value = server.ifBlank { ServerStore.get(context) }
         if (!ServerStore.isValid(value)) {
             error = "Use https, or http on your local network."
@@ -149,8 +142,7 @@ fun LoginScreen() {
         )
         Spacer(Modifier.height(Spacing.sm))
         Text(
-            "Sign in with your Aird account. Your browser opens for this, so your passkey and " +
-                "saved passwords work. Chat, voice, and video stay in this app.",
+            "Sign in with your Aird account. Chat, voice, and video stay in this app.",
             style = MaterialTheme.typography.bodyLarge,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center,
@@ -164,7 +156,7 @@ fun LoginScreen() {
             label = { Text("Server") },
             leadingIcon = { Icon(Icons.Rounded.Language, contentDescription = null) },
             singleLine = true,
-            enabled = !busy,
+            enabled = !working,
             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go, keyboardType = KeyboardType.Uri),
             keyboardActions = KeyboardActions(onGo = {
                 focus.clearFocus()
@@ -191,7 +183,7 @@ fun LoginScreen() {
                     FilterChip(
                         selected = selected,
                         onClick = { pick(host.url) },
-                        enabled = !busy,
+                        enabled = !working,
                         label = { Text(host.name) },
                     )
                 }
@@ -206,35 +198,140 @@ fun LoginScreen() {
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.fillMaxWidth(),
             )
-        } else if (state == SignInState.Waiting) {
-            Spacer(Modifier.height(Spacing.md))
-            Text(
-                "Finish signing in in your browser.",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                style = MaterialTheme.typography.bodyMedium,
-                modifier = Modifier.fillMaxWidth(),
-            )
         }
 
         Spacer(Modifier.height(Spacing.xxl))
-        Button(
-            onClick = {
-                focus.clearFocus()
-                signIn()
-            },
-            enabled = !busy,
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-        ) {
-            if (busy) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(18.dp),
-                    strokeWidth = 2.dp,
-                    color = LocalContentColor.current,
-                )
-                Spacer(Modifier.width(10.dp))
-            }
-            Text(label)
+        if (step == null || step is SignInStep.Failed || step is SignInStep.Redirect) {
+            WideButton(
+                label = when {
+                    working -> "Signing in…"
+                    step is SignInStep.Failed || state is SignInState.Failed -> "Try again"
+                    else -> "Continue"
+                },
+                busy = working,
+                onClick = {
+                    focus.clearFocus()
+                    signIn()
+                },
+            )
+        } else {
+            SignInStepForm(step = step, busy = working, onIdentify = { uid, password -> scope.launch { AuthFlow.submitCredentials(context, uid, password) } }, onPassword = { scope.launch { AuthFlow.submitPassword(context, it) } }, onCode = { scope.launch { AuthFlow.submitCode(context, it) } }, onPasskey = { scope.launch { (context as? android.app.Activity)?.let { AuthFlow.submitPasskey(it) } } }, onCodeInstead = { AuthFlow.useCodeInstead() })
         }
         Spacer(Modifier.height(Spacing.xl))
+    }
+}
+
+@Composable
+internal fun SignInStepForm(
+    step: SignInStep?,
+    busy: Boolean,
+    onIdentify: (String, String) -> Unit,
+    onPassword: (String) -> Unit,
+    onCode: (String) -> Unit,
+    onPasskey: () -> Unit,
+    onCodeInstead: () -> Unit,
+) {
+    var value by remember(step) { mutableStateOf("") }
+    when (step) {
+        SignInStep.Identify -> CredentialsFields(busy, onIdentify)
+        SignInStep.Password -> StepField("Password", value, { value = it }, busy, KeyboardType.Password, ImeAction.Done, password = true) { onPassword(value) }
+        is SignInStep.Passkey -> Column(Modifier.fillMaxWidth()) {
+            Text(
+                if (step.create) "Save a passkey on this device." else "Use the passkey for this account.",
+                style = MaterialTheme.typography.bodyLarge,
+            )
+            Text(
+                "The system sheet asks this device to confirm it is you.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = Spacing.sm),
+            )
+            Spacer(Modifier.height(Spacing.xl))
+            WideButton(if (step.create) "Create passkey" else "Use passkey", busy, onPasskey)
+            if (step.allowCode) {
+                TextButton(onClick = onCodeInstead, modifier = Modifier.fillMaxWidth()) { Text("Use a code instead") }
+            }
+        }
+        SignInStep.Code -> StepField("Code", value, { value = it.filter { ch -> ch.isDigit() }.take(6) }, busy, KeyboardType.NumberPassword, ImeAction.Done) { onCode(value) }
+        else -> Unit
+    }
+}
+
+@Composable
+private fun CredentialsFields(busy: Boolean, onSubmit: (String, String) -> Unit) {
+    var username by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
+    val focus = LocalFocusManager.current
+    val passwordFocus = remember { FocusRequester() }
+    Text("Username", style = MaterialTheme.typography.titleLarge, modifier = Modifier.fillMaxWidth())
+    Spacer(Modifier.height(Spacing.md))
+    OutlinedTextField(
+        value = username,
+        onValueChange = { username = it },
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        enabled = !busy,
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email, imeAction = ImeAction.Next),
+        keyboardActions = KeyboardActions(onNext = { passwordFocus.requestFocus() }),
+    )
+    Spacer(Modifier.height(Spacing.xl))
+    Text("Password", style = MaterialTheme.typography.titleLarge, modifier = Modifier.fillMaxWidth())
+    Spacer(Modifier.height(Spacing.md))
+    OutlinedTextField(
+        value = password,
+        onValueChange = { password = it },
+        modifier = Modifier.fillMaxWidth().focusRequester(passwordFocus),
+        singleLine = true,
+        enabled = !busy,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = {
+            focus.clearFocus()
+            onSubmit(username, password)
+        }),
+    )
+    Spacer(Modifier.height(Spacing.xl))
+    WideButton(if (busy) "Checking…" else "Continue", busy) {
+        focus.clearFocus()
+        onSubmit(username, password)
+    }
+}
+
+@Composable
+private fun StepField(
+    title: String,
+    value: String,
+    onValue: (String) -> Unit,
+    busy: Boolean,
+    keyboard: KeyboardType,
+    action: ImeAction,
+    password: Boolean = false,
+    onSubmit: () -> Unit,
+) {
+    val focus = LocalFocusManager.current
+    Text(title, style = MaterialTheme.typography.titleLarge, modifier = Modifier.fillMaxWidth())
+    Spacer(Modifier.height(Spacing.md))
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValue,
+        modifier = Modifier.fillMaxWidth(),
+        singleLine = true,
+        enabled = !busy,
+        visualTransformation = if (password) PasswordVisualTransformation() else androidx.compose.ui.text.input.VisualTransformation.None,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboard, imeAction = action),
+        keyboardActions = KeyboardActions(onDone = { focus.clearFocus(); onSubmit() }, onNext = { focus.clearFocus(); onSubmit() }, onGo = { focus.clearFocus(); onSubmit() }),
+    )
+    Spacer(Modifier.height(Spacing.xl))
+    WideButton(if (busy) "Checking…" else "Continue", busy, onSubmit)
+}
+
+@Composable
+private fun WideButton(label: String, busy: Boolean, onClick: () -> Unit) {
+    Button(onClick = onClick, enabled = !busy, modifier = Modifier.fillMaxWidth().height(52.dp)) {
+        if (busy) {
+            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = LocalContentColor.current)
+            Spacer(Modifier.width(10.dp))
+        }
+        Text(label)
     }
 }

@@ -67,18 +67,18 @@ import com.aird.WindowFlags
 import com.aird.call.AirdTelecom
 import com.aird.call.CallController
 import com.aird.call.CallPhase
+import com.aird.model.CallChrome
 import com.aird.call.ui.CallBubble
 import com.aird.call.ui.CallScreen
+import com.aird.feature.settings.DeviceAccess
 import com.aird.chat.data.ChatRepository
 import com.aird.data.PrivacyPrefs
 import com.aird.designsystem.motion.AirdMotion
 import com.aird.designsystem.motion.LocalReducedMotion
 import com.aird.designsystem.theme.AirdTheme
 import com.aird.designsystem.theme.Spacing
-import com.aird.session.PasskeyDevice
 import com.aird.session.Session
 import com.aird.ui.LoginScreen
-import com.aird.ui.PasskeyOffer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -115,7 +115,7 @@ object Startup {
     }
 }
 
-private enum class Gate { Splash, Login, Passkey, Onboarding, App }
+private enum class Gate { Splash, Login, Onboarding, Access, App }
 
 @Composable
 fun AirdRoot() {
@@ -123,8 +123,8 @@ fun AirdRoot() {
     val signedIn by Session.signedIn.collectAsStateWithLifecycle()
     val username by Session.username.collectAsStateWithLifecycle()
     val ready by Startup.ready.collectAsStateWithLifecycle()
-    var passkeyOffer by remember { mutableStateOf(false) }
     var showOnboarding by remember { mutableStateOf(!PrivacyPrefs.onboardingDone(context)) }
+    var showGuide by remember { mutableStateOf(!DeviceAccess.guideDone(context)) }
     val call by CallController.snapshot.collectAsStateWithLifecycle()
     val pip by MainActivity.inPip.collectAsStateWithLifecycle()
     val notificationDenied by MainActivity.notificationDenied.collectAsStateWithLifecycle()
@@ -137,10 +137,6 @@ fun AirdRoot() {
 
     val micPrompt = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         CallController.microphoneAnswered(context, granted)
-    }
-    val notifyPrompt = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        context.getSharedPreferences("aird", Context.MODE_PRIVATE).edit().putBoolean(NOTIFICATIONS_PROMPTED, true).apply()
-        if (!granted) MainActivity.notificationDenied.value = true
     }
     LaunchedEffect(micNeeded) {
         if (micNeeded) micPrompt.launch(Manifest.permission.RECORD_AUDIO)
@@ -160,8 +156,10 @@ fun AirdRoot() {
         WindowFlags.apply(activity, secureChat, call, pip)
     }
     LaunchedEffect(signedIn, username) {
-        passkeyOffer = signedIn && username.isNotBlank() && PasskeyDevice.shouldOffer(context, username)
-        if (signedIn) showOnboarding = !PrivacyPrefs.onboardingDone(context)
+        if (signedIn) {
+            showOnboarding = !PrivacyPrefs.onboardingDone(context)
+            showGuide = !DeviceAccess.guideDone(context)
+        }
     }
     LaunchedEffect(signedIn) {
         if (!signedIn) return@LaunchedEffect
@@ -170,12 +168,7 @@ fun AirdRoot() {
         ChatRepository.warmStart(context)
         ChatRepository.prepare(context)
         ChatRepository.refresh(context, quiet = true)
-        if (Build.VERSION.SDK_INT >= 33 &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
-            !context.getSharedPreferences("aird", Context.MODE_PRIVATE).getBoolean(NOTIFICATIONS_PROMPTED, false)
-        ) {
-            notifyPrompt.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        com.aird.transfer.CameraBackup.watch(context)
     }
 
     AirdTheme {
@@ -183,11 +176,11 @@ fun AirdRoot() {
         val gate = when {
             !signedIn && !ready -> Gate.Splash
             !signedIn -> Gate.Login
-            passkeyOffer && !locked -> Gate.Passkey
             showOnboarding && !locked -> Gate.Onboarding
+            showGuide && !locked -> Gate.Access
             else -> Gate.App
         }
-        val ongoing = call.minimized && call.phase != CallPhase.Idle && !pip && (call.mode != "video" || backgroundOnly)
+        val ongoing = false
         Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
             Column(Modifier.fillMaxSize()) {
                 AnimatedVisibility(ongoing && gate == Gate.App, enter = AirdMotion.reveal(reduced), exit = AirdMotion.hide(reduced)) {
@@ -206,8 +199,8 @@ fun AirdRoot() {
                         when (current) {
                             Gate.Splash -> Box(Modifier.fillMaxSize())
                             Gate.Login -> LoginScreen()
-                            Gate.Passkey -> PasskeyOffer(username) { passkeyOffer = false }
                             Gate.Onboarding -> OnboardingScreen(onFinished = { showOnboarding = false })
+                            Gate.Access -> AccessGuide(onFinished = { showGuide = false })
                             Gate.App -> AirdNavHost()
                         }
                     }
@@ -220,10 +213,10 @@ fun AirdRoot() {
             ) { LockGate() }
             val appear = if (reduced || call.phase == CallPhase.Incoming) EnterTransition.None else fadeIn(tween(220))
             val outcome = call.phase == CallPhase.Idle && call.status.isNotEmpty()
-            val showCall = outcome || pip || (call.phase != CallPhase.Idle && !call.minimized)
-            val showBubble = call.minimized && call.mode == "video" && call.phase != CallPhase.Idle && !pip && !backgroundOnly
+            val showCall = outcome || pip || (call.phase != CallPhase.Idle && (call.chrome == CallChrome.Full || call.chrome == CallChrome.SystemPip))
+            val showBubble = call.chrome == CallChrome.Float && call.phase != CallPhase.Idle && !pip
             AnimatedVisibility(visible = showCall, modifier = Modifier.fillMaxSize(), enter = appear, exit = ExitTransition.None) { CallScreen() }
-            AnimatedVisibility(visible = showBubble, modifier = Modifier.fillMaxSize(), enter = appear, exit = ExitTransition.None) { CallBubble() }
+            if (showBubble) CallBubble()
         }
         if (notificationDenied) {
             AlertDialog(

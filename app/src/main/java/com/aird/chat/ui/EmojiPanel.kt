@@ -3,7 +3,6 @@ package com.aird.chat.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,13 +18,14 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -44,16 +44,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.emoji2.emojipicker.EmojiPickerView
+import coil.compose.AsyncImage
 import com.aird.chat.data.EmojiPreferences
 import com.aird.chat.data.EmojiSearchIndex
+import com.aird.chat.data.KlipyGif
+import com.aird.chat.data.KlipyRepository
+import com.aird.designsystem.haptics.LocalAirdHaptics
 import kotlinx.coroutines.delay
 import java.text.BreakIterator
 
@@ -63,11 +66,13 @@ fun EmojiPanel(
     showBackspace: Boolean = false,
     onBackspace: () -> Unit = {},
     onPick: (String) -> Unit,
+    onPickGif: ((url: String, title: String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
+    val haptic = LocalAirdHaptics.current
     var recentTick by remember { mutableIntStateOf(0) }
     var searchQuery by remember { mutableStateOf("") }
+    var selectedTab by remember { mutableIntStateOf(0) }
     var currentSkin by remember { mutableStateOf(EmojiPreferences.getSkinTone(context)) }
     val surface = MaterialTheme.colorScheme.surface.toArgb()
 
@@ -91,6 +96,37 @@ fun EmojiPanel(
             ) {}
         }
 
+        // Mode Switcher Tabs (Emojis vs Klipy GIFs)
+        if (onPickGif != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 2.dp),
+                horizontalArrangement = Arrangement.Start,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                FilterChip(
+                    selected = selectedTab == 0,
+                    onClick = {
+                        selectedTab = 0
+                        searchQuery = ""
+                    },
+                    label = { Text("Emojis 😊", fontSize = 12.sp) },
+                    shape = RoundedCornerShape(16.dp),
+                )
+                Spacer(Modifier.width(8.dp))
+                FilterChip(
+                    selected = selectedTab == 1,
+                    onClick = {
+                        selectedTab = 1
+                        searchQuery = ""
+                    },
+                    label = { Text("Klipy GIFs 🎬", fontSize = 12.sp) },
+                    shape = RoundedCornerShape(16.dp),
+                )
+            }
+        }
+
         // Top Search Bar & Skin Tone Bar Row
         Row(
             modifier = Modifier
@@ -101,7 +137,7 @@ fun EmojiPanel(
             OutlinedTextField(
                 value = searchQuery,
                 onValueChange = { searchQuery = it },
-                placeholder = { Text("Search emojis…", fontSize = 13.sp) },
+                placeholder = { Text(if (selectedTab == 1) "Search Klipy GIFs…" else "Search emojis…", fontSize = 13.sp) },
                 leadingIcon = {
                     Icon(
                         Icons.Default.Search,
@@ -123,44 +159,51 @@ fun EmojiPanel(
                 textStyle = MaterialTheme.typography.bodyMedium.copy(fontSize = 13.sp)
             )
 
-            Spacer(Modifier.width(8.dp))
+            if (selectedTab == 0) {
+                Spacer(Modifier.width(8.dp))
 
-            // Skin Tone Quick Bar
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                EmojiPreferences.allSkins.forEach { skin ->
-                    val isSelected = currentSkin == skin.id
-                    Box(
-                        contentAlignment = Alignment.Center,
-                        modifier = Modifier
-                            .size(28.dp)
-                            .clip(CircleShape)
-                            .background(
-                                if (isSelected) MaterialTheme.colorScheme.primaryContainer
-                                else Color.Transparent
-                            )
-                            .clickable {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                currentSkin = skin.id
-                                EmojiPreferences.setSkinTone(context, skin.id)
-                                recentTick += 1
-                            }
-                    ) {
-                        Text(skin.preview, fontSize = 14.sp)
+                // Skin Tone Quick Bar
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f))
+                        .padding(horizontal = 4.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    EmojiPreferences.allSkins.forEach { skin ->
+                        val isSelected = currentSkin == skin.id
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier
+                                .size(28.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isSelected) MaterialTheme.colorScheme.primaryContainer
+                                    else Color.Transparent
+                                )
+                                .clickable {
+                                    haptic.lightTick()
+                                    currentSkin = skin.id
+                                    EmojiPreferences.setSkinTone(context, skin.id)
+                                    recentTick += 1
+                                }
+                        ) {
+                            Text(skin.preview, fontSize = 14.sp)
+                        }
                     }
                 }
             }
         }
 
-        // Emoji Grid / Picker Content Area
+        // Content Area (Emoji Grid vs Klipy GIF Grid)
         Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
-            if (searchQuery.isNotBlank()) {
+            if (selectedTab == 1 && onPickGif != null) {
+                KlipyGifGrid(
+                    query = searchQuery,
+                    onPickGif = onPickGif,
+                )
+            } else if (searchQuery.isNotBlank()) {
                 if (filteredEmojis.isEmpty()) {
                     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
@@ -183,7 +226,7 @@ fun EmojiPanel(
                                     .size(42.dp)
                                     .clip(CircleShape)
                                     .clickable {
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        haptic.lightTick()
                                         EmojiPreferences.remember(context, chosen)
                                         recentTick += 1
                                         onPick(chosen)
@@ -205,7 +248,7 @@ fun EmojiPanel(
                         view.setOnEmojiPickedListener { item ->
                             val raw = item.emoji
                             if (raw.isNotEmpty()) {
-                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                haptic.lightTick()
                                 val chosen = EmojiPreferences.applySkinTone(raw, view.context)
                                 EmojiPreferences.remember(view.context, chosen)
                                 recentTick += 1
@@ -217,7 +260,7 @@ fun EmojiPanel(
             }
 
             // Auto-repeating Floating Backspace Action Button
-            if (showBackspace) {
+            if (showBackspace && selectedTab == 0) {
                 AutoRepeatingBackspacePill(
                     onBackspace = onBackspace,
                     modifier = Modifier
@@ -230,22 +273,82 @@ fun EmojiPanel(
 }
 
 @Composable
+private fun KlipyGifGrid(
+    query: String,
+    onPickGif: (url: String, title: String) -> Unit,
+) {
+    val haptic = LocalAirdHaptics.current
+    var gifs by remember { mutableStateOf<List<KlipyGif>>(emptyList()) }
+    var loading by remember { mutableStateOf(true) }
+
+    LaunchedEffect(query) {
+        loading = true
+        delay(200)
+        gifs = KlipyRepository.fetchGifs(query)
+        loading = false
+    }
+
+    if (loading && gifs.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
+        }
+    } else if (gifs.isEmpty()) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                if (query.isBlank()) "No GIFs found" else "No Klipy GIFs matching \"$query\"",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = 13.sp,
+            )
+        }
+    } else {
+        LazyVerticalGrid(
+            columns = GridCells.Fixed(2),
+            modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp),
+            contentPadding = PaddingValues(bottom = 56.dp, top = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            items(gifs, key = { it.id }) { gif ->
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(120.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                        .clickable {
+                            haptic.lightTick()
+                            onPickGif(gif.url, gif.title)
+                        },
+                ) {
+                    AsyncImage(
+                        model = gif.previewUrl,
+                        contentDescription = gif.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun AutoRepeatingBackspacePill(
     onBackspace: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val haptic = LocalHapticFeedback.current
+    val haptic = LocalAirdHaptics.current
     var isPressed by remember { mutableStateOf(false) }
 
     LaunchedEffect(isPressed) {
         if (isPressed) {
-            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            haptic.lightTick()
             onBackspace()
-            delay(380) // Initial press delay
+            delay(380)
             while (isPressed) {
-                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                haptic.lightTick()
                 onBackspace()
-                delay(65) // Rapid repeat delay
+                delay(65)
             }
         }
     }

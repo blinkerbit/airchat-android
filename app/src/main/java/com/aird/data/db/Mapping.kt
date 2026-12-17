@@ -85,7 +85,7 @@ internal fun ConversationEntity.toModel(): Conversation = Conversation(
         }
     },
     online = false,
-    request = request,
+    request = if (request == "null") "" else request,
 )
 
 internal fun receiptsJson(rows: List<ReadReceipt>): String = JSONArray().apply {

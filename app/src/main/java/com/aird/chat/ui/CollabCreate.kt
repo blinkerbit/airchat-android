@@ -2,14 +2,6 @@ package com.aird.chat.ui
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInHorizontally
-import androidx.compose.animation.slideOutHorizontally
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +9,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -57,9 +50,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.aird.chat.data.CollabException
 import com.aird.chat.data.CollabRepository
+import com.aird.designsystem.components.SegmentedGroup
+import com.aird.designsystem.components.SwitchRow
 import com.aird.chat.model.ListDraft
 import com.aird.chat.model.MeetDraft
 import com.aird.chat.model.PollDraft
+import com.aird.designsystem.motion.AirdMotion
 import com.aird.ui.LocalAirdReducedMotion
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -83,17 +79,7 @@ fun PlusPanel(
     BackHandler(enabled = page != "menu") { page = "menu" }
     AnimatedContent(
         targetState = page,
-        transitionSpec = {
-            if (reduced) {
-                EnterTransition.None togetherWith ExitTransition.None
-            } else if (targetState == "menu") {
-                (fadeIn(tween(180)) + slideInHorizontally { -it / 5 }) togetherWith
-                    (fadeOut(tween(140)) + slideOutHorizontally { it / 5 })
-            } else {
-                (fadeIn(tween(180)) + slideInHorizontally { it / 5 }) togetherWith
-                    (fadeOut(tween(140)) + slideOutHorizontally { -it / 5 })
-            }
-        },
+        transitionSpec = { with(AirdMotion) { slide(targetState != "menu", reduced) } },
         modifier = Modifier.fillMaxWidth(),
         label = "plus-panel",
     ) { current ->
@@ -394,9 +380,6 @@ internal fun MeetFields(
     var title by remember(resetKey) { mutableStateOf(initial.title) }
     var privateShare by remember(resetKey) { mutableStateOf(initial.privateShare) }
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
-        if (note.isNotBlank()) {
-            Text(note, fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.65f), modifier = Modifier.padding(top = 4.dp))
-        }
         OutlinedTextField(
             value = title,
             onValueChange = { title = it },
@@ -405,8 +388,27 @@ internal fun MeetFields(
             placeholder = { Text("Team sync") },
             singleLine = true,
         )
-        PrivateCheck(privateShare) { privateShare = it }
-        SubmitRow(submitLabel, busy, error) { onSubmit(MeetDraft(title, privateShare)) }
+        SegmentedGroup {
+            SwitchRow(
+                title = "Private",
+                subtitle = "Only people in this chat",
+                checked = privateShare,
+                onCheckedChange = { privateShare = it },
+            )
+        }
+        if (note.isNotBlank()) {
+            Text(note, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(top = 8.dp))
+        }
+        if (error.isNotBlank()) {
+            Text(error, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(top = 6.dp))
+        }
+        Button(
+            onClick = { onSubmit(MeetDraft(title, privateShare)) },
+            enabled = !busy,
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp, bottom = 8.dp).height(52.dp),
+        ) {
+            Text(if (submitLabel.startsWith("Create")) "Create" else submitLabel)
+        }
     }
 }
 

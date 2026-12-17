@@ -202,13 +202,19 @@ class MainActivity : ComponentActivity() {
         super.onUserLeaveHint()
         val call = CallController.snapshot.value
         val active = call.phase == CallPhase.Live || call.phase == CallPhase.Outgoing || call.phase == CallPhase.Joining
-        if (active && !call.minimized) enterCallPip()
+        if (active && !MainActivity.suppressPip) {
+            CallController.markSystemPip()
+            enterCallPip()
+        }
         AppLock.lockIfIdle()
     }
 
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        val wasPip = inPip.value
         inPip.value = isInPictureInPictureMode
+        if (isInPictureInPictureMode) CallController.markSystemPip()
+        else if (wasPip && CallController.snapshot.value.phase != com.aird.call.CallPhase.Idle) CallController.minimize()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -217,11 +223,12 @@ class MainActivity : ComponentActivity() {
     }
 
     fun enterCallPip(): Boolean {
+        if (MainActivity.suppressPip) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         if (isInPictureInPictureMode) return true
         val call = CallController.snapshot.value
         if (call.phase != CallPhase.Live && call.phase != CallPhase.Outgoing && call.phase != CallPhase.Joining) return false
-        CallController.expand()
+        CallController.markSystemPip()
         return try {
             enterPictureInPictureMode(pipParams())
         } catch (_: IllegalStateException) {
@@ -249,7 +256,7 @@ class MainActivity : ComponentActivity() {
         val builder = PictureInPictureParams.Builder().setAspectRatio(ratio).setActions(actions.take(limit.coerceAtLeast(1)))
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             val active = call.phase == CallPhase.Live || call.phase == CallPhase.Outgoing || call.phase == CallPhase.Joining
-            builder.setAutoEnterEnabled(active && !call.minimized)
+            builder.setAutoEnterEnabled(active && !call.minimized && !MainActivity.suppressPip)
         }
         return builder.build()
     }
@@ -347,6 +354,9 @@ class MainActivity : ComponentActivity() {
 
     companion object {
         val inPip = MutableStateFlow(false)
+
+        @Volatile
+        var suppressPip: Boolean = false
         val sharedContent = MutableStateFlow<SharedContent?>(null)
         val notificationDenied = MutableStateFlow(false)
         val secureChat = MutableStateFlow(false)

@@ -133,13 +133,19 @@
 
         <activity
             android:name=".ChatBubbleActivity"
-            android:exported="false"
+            android:exported="true"
             android:documentLaunchMode="always"
             android:resizeableActivity="true"
             android:allowEmbedded="true"
             android:theme="@style/Theme.Aird"
             android:windowSoftInputMode="adjustResize"
-            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize" />
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="aird" android:host="bubble" />
+            </intent-filter>
+        </activity>
 
         <activity
             android:name=".SaveToAirdActivity"

@@ -93,6 +93,35 @@ object ChatNotifier {
         publish(context, conversationId, title, sender, group, messageId, alert, notes, expand = false)
     }
 
+    fun publishConversations(context: Context, conversations: List<Conversation>) {
+        val app = context.applicationContext
+        val max = ShortcutManagerCompat.getMaxShortcutCountPerActivity(app).coerceAtLeast(1)
+        val ranked = conversations.filter { it.id.isNotEmpty() && it.request.isEmpty() }.take(max)
+        if (ranked.isEmpty()) return
+        val shortcuts = ranked.map { conversation ->
+            val label = conversation.name().ifBlank { "Chat" }
+            val icon = avatar(label)
+            val open = InternalLaunch.stamp(app, Intent(app, MainActivity::class.java).apply {
+                action = Intent.ACTION_VIEW
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("action", "open_chat")
+                putExtra("conversation_id", conversation.id)
+            })
+            ShortcutInfoCompat.Builder(app, conversation.id)
+                .setShortLabel(label.take(30))
+                .setLongLived(true)
+                .setIcon(icon)
+                .setIntent(open)
+                .setPerson(Person.Builder().setName(label).setKey(conversation.id).setIcon(icon).setImportant(true).build())
+                .setCategories(setOf("android.shortcut.conversation", "android.shortcut.share-target", SHARE_TARGET_CATEGORY))
+                .build()
+        }
+        try {
+            ShortcutManagerCompat.setDynamicShortcuts(app, shortcuts)
+        } catch (_: Exception) {
+        }
+    }
+
     fun showBubble(context: Context, conversation: Conversation) {
         val app = context.applicationContext
         if (conversation.id.isEmpty()) return
@@ -137,7 +166,7 @@ object ChatNotifier {
             notes.last().messageId,
             alert = false,
             notes = notes,
-            expand = true,
+            expand = false,
         )
     }
 
@@ -157,6 +186,19 @@ object ChatNotifier {
         }
         val meta = synchronized(gate) { loadMeta(context, conversationId) } ?: return
         publish(context, conversationId, meta.title, meta.sender, meta.group, meta.messageId, false, notes, expand = false)
+    }
+
+    fun clearUnread(context: Context, conversationId: String) {
+        if (conversationId.isEmpty()) return
+        val app = context.applicationContext
+        synchronized(gate) {
+            memory.remove(conversationId)
+            notesPrefs(app).edit().remove(conversationId).remove(metaKey(conversationId)).apply()
+        }
+        val remainingUnread = synchronized(gate) {
+            memory.values.sumOf { it.size }
+        }
+        UnreadBadge.apply(app, remainingUnread)
     }
 
     fun cancel(context: Context, conversationId: String) {
@@ -386,11 +428,11 @@ object ChatNotifier {
             .setSilent(!shouldAlert)
             .setDefaults(if (shouldAlert) NotificationCompat.DEFAULT_ALL else 0)
             .setOnlyAlertOnce(!shouldAlert)
-            .setAutoCancel(true)
+            .setAutoCancel(false)
             .addAction(replyAction)
             .addAction(android.R.drawable.ic_menu_view, "Mark read", readPending)
             .addPerson(conversation)
-        publishShortcut(app, conversationId, label, icon, open, bubblePending, builder, expand)
+        publishShortcut(app, conversationId, label, icon, bubbleOpen, bubblePending, builder)
         val manager = app.getSystemService(NotificationManager::class.java)
         val id = conversationId.hashCode()
         try {
@@ -428,10 +470,9 @@ object ChatNotifier {
         conversationId: String,
         label: String,
         icon: IconCompat,
-        open: Intent,
-        bubbleIntent: PendingIntent,
+        shortcutIntent: Intent,
+        bubblePending: PendingIntent,
         builder: NotificationCompat.Builder,
-        autoExpand: Boolean,
     ) {
         try {
             val existing = ShortcutManagerCompat.getDynamicShortcuts(context)
@@ -442,7 +483,7 @@ object ChatNotifier {
                 .setShortLabel(label.take(30))
                 .setLongLived(true)
                 .setIcon(icon)
-                .setIntent(open)
+                .setIntent(shortcutIntent)
                 .setPerson(Person.Builder().setName(label).setKey(conversationId).setIcon(icon).setImportant(true).build())
                 .setCategories(
                     setOf(
@@ -455,9 +496,9 @@ object ChatNotifier {
             ShortcutManagerCompat.pushDynamicShortcut(context, shortcut)
             builder.setShortcutId(conversationId)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val bubble = NotificationCompat.BubbleMetadata.Builder(bubbleIntent, icon)
+                val bubble = NotificationCompat.BubbleMetadata.Builder(bubblePending, icon)
                     .setDesiredHeight(600)
-                    .setAutoExpandBubble(autoExpand)
+                    .setAutoExpandBubble(false)
                     .setSuppressNotification(false)
                     .build()
                 builder.setBubbleMetadata(bubble)

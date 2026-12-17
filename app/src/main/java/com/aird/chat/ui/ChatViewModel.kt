@@ -57,6 +57,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { ChatRepository.attach(getApplication(), uris, caption, replyToId, mediaKind) }
     }
 
+    fun sendGifUrl(gifUrl: String, title: String = "") {
+        viewModelScope.launch { ChatRepository.sendGifUrl(getApplication(), gifUrl, title) }
+    }
+
     fun attachTo(conversationId: String, uris: List<Uri>, caption: String) {
         viewModelScope.launch { ChatRepository.attachTo(getApplication(), conversationId, uris, caption) }
     }

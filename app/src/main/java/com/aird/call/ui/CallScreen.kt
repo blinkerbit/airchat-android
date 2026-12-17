@@ -12,17 +12,12 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.ContentTransform
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -32,20 +27,34 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.Switch
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
@@ -54,6 +63,7 @@ import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.StopScreenShare
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.DropdownMenu
@@ -62,7 +72,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -80,9 +92,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.TextUnit
@@ -96,13 +111,22 @@ import com.aird.call.CallController
 import com.aird.call.CallDevices
 import com.aird.call.CallPhase
 import com.aird.call.DeviceChoice
+import com.aird.call.ParticipantVideo
+import com.aird.model.AudioKind
+import com.aird.model.Option
+import com.aird.model.PictureMode
+import com.aird.ui.OptionSheet
 import com.aird.designsystem.components.Avatar
 import com.aird.designsystem.components.avatarBrush
+import com.aird.designsystem.motion.AirdMotion
 import com.aird.designsystem.theme.LocalAirdColors
 import com.aird.ui.LocalAirdReducedMotion
 import com.aird.ui.PressIconButton
 import io.livekit.android.renderer.TextureViewRenderer
+import io.livekit.android.room.track.RemoteVideoTrack
+import io.livekit.android.room.track.Track
 import io.livekit.android.room.track.VideoTrack
+import io.livekit.android.room.track.video.VideoSinkVisibility
 import kotlinx.coroutines.delay
 import livekit.org.webrtc.Camera2Enumerator
 import livekit.org.webrtc.RendererCommon
@@ -116,6 +140,8 @@ fun CallScreen() {
     val remote by CallController.remoteVideo.collectAsState()
     val local by CallController.localVideo.collectAsState()
     val screen by CallController.screenVideo.collectAsState()
+    val participants by CallController.participants.collectAsState()
+    var now by remember { mutableLongStateOf(System.currentTimeMillis()) }
     val swapped by CallController.swapped.collectAsState()
     val collapsed by CallController.tileCollapsed.collectAsState()
     val tile by CallController.tile.collectAsState()
@@ -138,6 +164,8 @@ fun CallScreen() {
         if (granted) CallController.accept(context, withCamera = true)
     }
     val capture = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        MainActivity.suppressPip = false
+        (context as? MainActivity)?.updatePipParams()
         val data = result.data
         if (result.resultCode == android.app.Activity.RESULT_OK && data != null) CallController.beginShare(context, data)
     }
@@ -149,8 +177,17 @@ fun CallScreen() {
         null
     }
     val tileFeed = if (call.mode != "video" || full == null) null else if (swapped) remote?.takeIf { it != full } else self?.takeIf { it != full }
+    val isGroupCall = participants.size > 2
     val live = call.phase == CallPhase.Live
     val peerName = call.peer.ifEmpty { "Aird" }
+
+    LaunchedEffect(call.connectedAt, call.phase) {
+        if (call.connectedAt <= 0L || call.phase == CallPhase.Idle) return@LaunchedEffect
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000)
+        }
+    }
 
     LaunchedEffect(call.phase, lastInteract, live) {
         if (!live) {
@@ -179,8 +216,20 @@ fun CallScreen() {
                 }
             },
     ) {
-        if (full != null) key("stage") { VideoSurface(full, Modifier.fillMaxSize()) }
-        if (!inPip && full == null) {
+        if (isGroupCall && call.mode == "video") {
+            GroupStage(
+                participants = participants,
+                pinned = call.pinned,
+                onPin = { CallController.pin(it) },
+                modifier = Modifier.fillMaxSize().statusBarsPadding().padding(bottom = 120.dp),
+            )
+        } else if (full != null) {
+            key("stage") { VideoSurface(full, Modifier.fillMaxSize()) }
+        }
+
+        if (!inPip && call.mode != "video" && isGroupCall) {
+            VoiceRoster(participants.filter { !it.isLocal }, Modifier.align(Alignment.Center))
+        } else if (!inPip && full == null && !isGroupCall) {
             PeerBackdrop(name = peerName, ringing = call.phase == CallPhase.Incoming || call.phase == CallPhase.Outgoing)
             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                 RingingAvatar(
@@ -199,16 +248,19 @@ fun CallScreen() {
                 else FadingStatus(call.status, Modifier.padding(top = 6.dp), onOverlay.copy(alpha = 0.78f))
             }
         }
-        if (!inPip && full != null) {
+
+        if (!inPip && full != null && !isGroupCall) {
             val overlay = if (call.status.isNotEmpty() && call.status != "Connected") call.status else ""
             FadingStatus(overlay, Modifier.align(Alignment.TopCenter).statusBarsPadding().padding(top = 56.dp), onOverlay, 18.sp)
         }
+
         if (inPip && full == null && call.phase != CallPhase.Idle) {
             Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                 Avatar(name = peerName, size = 56.dp)
                 Text(peerName, color = onOverlay, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.padding(top = 8.dp))
             }
         }
+
         if (inPip && call.phase != CallPhase.Idle) {
             Row(
                 Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(scheme.scrim.copy(alpha = 0.6f)).padding(vertical = 4.dp),
@@ -229,54 +281,121 @@ fun CallScreen() {
                 }
             }
         }
-        if (!inPip && tileFeed != null && !collapsed && call.phase != CallPhase.Idle) {
-            Box(
-                Modifier
-                    .align(Alignment.TopEnd)
-                    .zIndex(2f)
-                    .offset { IntOffset(tile.x.roundToInt(), tile.y.roundToInt()) }
-                    .padding(top = 48.dp, end = 16.dp)
-                    .size(width = 108.dp, height = 160.dp)
-                    .background(Color.Black, RoundedCornerShape(16.dp)),
-            ) {
-                key("self") {
-                    VideoSurface(
-                        tileFeed,
-                        Modifier.fillMaxSize().pointerInput(tileFeed) {
+
+        // WhatsApp Style Floating Thumbnail Box (1-on-1 Video Call)
+        if (!inPip && !isGroupCall && tileFeed != null && call.phase != CallPhase.Idle) {
+            if (collapsed) {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .zIndex(2f)
+                        .statusBarsPadding()
+                        .padding(top = 56.dp, end = 16.dp)
+                        .size(40.dp)
+                        .clip(CircleShape)
+                        .background(scheme.scrim.copy(alpha = 0.7f))
+                        .clickable {
+                            CallController.restoreTile()
+                            bumpControls()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Default.Videocam, contentDescription = "Show tile", tint = onOverlay, modifier = Modifier.size(20.dp))
+                }
+            } else {
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .zIndex(2f)
+                        .offset { IntOffset(tile.x.roundToInt(), tile.y.roundToInt()) }
+                        .padding(top = 48.dp, end = 16.dp)
+                        .size(width = 120.dp, height = 175.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .border(1.5.dp, Color.White.copy(alpha = 0.35f), RoundedCornerShape(16.dp))
+                        .background(Color.Black, RoundedCornerShape(16.dp))
+                        .pointerInput(tileFeed) {
                             var moved = 0f
                             detectDragGestures(
+                                onDragStart = { moved = 0f },
                                 onDrag = { change, drag ->
                                     change.consume()
                                     moved += abs(drag.x) + abs(drag.y)
-                                    CallController.moveTile(tile.x + drag.x, tile.y + drag.y)
+                                    val current = CallController.tile.value
+                                    CallController.moveTile(current.x + drag.x, current.y + drag.y)
                                     bumpControls()
                                 },
+                                onDragCancel = {
+                                    if (moved < 10f) {
+                                        CallController.swapFeeds()
+                                        bumpControls()
+                                    }
+                                },
                                 onDragEnd = {
-                                    if (moved < 12f) CallController.swapFeeds()
+                                    if (moved < 10f) {
+                                        CallController.swapFeeds()
+                                        bumpControls()
+                                    }
                                 },
                             )
                         },
-                        corners = 16.dp,
+                ) {
+                    key("self") {
+                        VideoSurface(
+                            tileFeed,
+                            Modifier.fillMaxSize(),
+                            corners = 16.dp,
+                        )
+                    }
+                    // Tap-to-swap badge on selfie/thumbnail tile
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomStart)
+                            .padding(6.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color.Black.copy(alpha = 0.7f))
+                            .padding(horizontal = 6.dp, vertical = 3.dp),
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Default.Flip,
+                                contentDescription = "Tap to swap",
+                                tint = Color.White.copy(alpha = 0.9f),
+                                modifier = Modifier.size(12.dp),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = if (swapped) peerName else "You",
+                                color = Color.White,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Text(
+                        "–",
+                        color = onOverlay,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .clickable {
+                                CallController.collapseTile()
+                                bumpControls()
+                            }
+                            .padding(8.dp),
+                        fontSize = 22.sp,
                     )
                 }
-                Text(
-                    "–",
-                    color = onOverlay,
-                    modifier = Modifier.align(Alignment.TopStart).clickable {
-                        CallController.collapseTile()
-                        bumpControls()
-                    }.padding(6.dp),
-                    fontSize = 22.sp,
-                )
             }
         }
+
         if (!inPip && call.phase != CallPhase.Idle) {
             val reduced = LocalAirdReducedMotion.current
             AnimatedVisibility(
                 visible = controlsVisible || call.phase == CallPhase.Incoming,
                 modifier = Modifier.align(Alignment.BottomCenter),
-                enter = if (reduced) EnterTransition.None else fadeIn(tween(160)),
-                exit = if (reduced) ExitTransition.None else fadeOut(tween(220)),
+                enter = AirdMotion.reveal(reduced),
+                exit = AirdMotion.hide(reduced),
             ) {
                 Column(
                     Modifier.navigationBarsPadding().padding(bottom = 12.dp).fillMaxWidth(),
@@ -284,8 +403,8 @@ fun CallScreen() {
                 ) {
                     AnimatedVisibility(
                         visible = call.routeHint.isNotEmpty(),
-                        enter = if (reduced) EnterTransition.None else fadeIn(tween(160)),
-                        exit = if (reduced) ExitTransition.None else fadeOut(tween(220)),
+                        enter = AirdMotion.reveal(reduced),
+                        exit = AirdMotion.hide(reduced),
                     ) {
                         Text(
                             call.routeHint,
@@ -323,143 +442,321 @@ fun CallScreen() {
                                 Text("Decline", color = onOverlay, fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp))
                             }
                         } else {
-                            CallButton(glass, if (call.muted) Icons.Default.MicOff else Icons.Default.Mic, "Mute") {
+                            val activeRoute = call.routes.firstOrNull { it.active }
+                            val audioIcon = when (activeRoute?.kind) {
+                                AudioKind.Speaker -> Icons.AutoMirrored.Filled.VolumeUp
+                                AudioKind.Bluetooth, AudioKind.Wired, AudioKind.Usb -> Icons.Default.Headphones
+                                else -> Icons.Default.Phone
+                            }
+                            val audioName = activeRoute?.name ?: when (call.output) {
+                                "speaker" -> "Speaker"
+                                "earpiece" -> "Earpiece"
+                                else -> "Audio"
+                            }
+                            CallControl(glass, if (call.muted) Icons.Default.MicOff else Icons.Default.Mic, "Mute", onOverlay) {
                                 CallController.toggleMute()
                                 bumpControls()
                             }
-                            Box {
-                                var audioChoices by remember { mutableStateOf(emptyList<DeviceChoice>()) }
-                                val audioIcon = when (call.output) {
-                                    "speaker" -> Icons.AutoMirrored.Filled.VolumeUp
-                                    "headset" -> Icons.Default.Headphones
-                                    else -> Icons.Default.Phone
-                                }
-                                val audioName = when (call.output) {
-                                    "speaker" -> "Speaker"
-                                    "headset" -> "Headset"
-                                    else -> "Earpiece"
-                                }
-                                CallButton(glass, audioIcon, audioName) {
-                                    bumpControls()
-                                    audioChoices = CallDevices.audioOutputs(context, CallController.room())
-                                    val hasHeadset = audioChoices.any { CallDevices.outputKey(it) == "headset" }
-                                    if (hasHeadset || audioChoices.size > 2) {
-                                        menu = if (menu == "audio") "" else "audio"
-                                    } else {
-                                        CallController.toggleSpeaker(context)
-                                    }
-                                }
-                                AudioMenu(
-                                    open = menu == "audio",
-                                    devices = audioChoices,
-                                    onDismiss = { menu = "" },
-                                    onSelect = { choice ->
-                                        menu = ""
-                                        CallController.chooseOutput(context, choice)
-                                        bumpControls()
-                                    },
-                                )
+                            CallControl(glass, audioIcon, audioName, onOverlay) {
+                                bumpControls()
+                                menu = if (menu == "audio") "" else "audio"
                             }
-                            if (call.mode == "video") {
-                                CallButton(glass, if (call.cameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff, "Camera") {
-                                    CallController.toggleCamera()
-                                    bumpControls()
-                                }
-                                if (call.cameraOn) {
-                                    CallButton(glass, Icons.Default.Cameraswitch, "Switch Camera") {
-                                        CallController.switchCamera(context)
-                                        bumpControls()
-                                    }
-                                }
-                                CallButton(glass, if (call.sharing) Icons.Default.StopScreenShare else Icons.Default.ScreenShare, "Share") {
-                                    bumpControls()
-                                    if (call.sharing) CallController.stopShare(context)
-                                    else {
-                                        val manager = context.getSystemService(MediaProjectionManager::class.java)
-                                        capture.launch(manager.createScreenCaptureIntent())
-                                    }
+                            CallControl(glass, if (call.cameraOn) Icons.Default.Videocam else Icons.Default.VideocamOff, "Camera", onOverlay) {
+                                bumpControls()
+                                if (call.mode == "video") CallController.toggleCamera()
+                                else if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+                                    CallController.setCallMode(context, true)
+                                } else {
+                                    cameraPermission.launch(Manifest.permission.CAMERA)
                                 }
                             }
-                            CallButton(decline, Icons.Default.CallEnd, "End") { CallController.hangUp(context) }
+                            CallControl(glass, Icons.Default.Cameraswitch, "Flip", onOverlay) {
+                                bumpControls()
+                                if (call.cameraOn) CallController.switchCamera(context)
+                            }
+                            CallControl(decline, Icons.Default.CallEnd, "End", onOverlay) { CallController.hangUp(context) }
                         }
                     }
                 }
             }
             AnimatedVisibility(
                 visible = (controlsVisible || call.phase == CallPhase.Incoming) &&
-                    (call.phase == CallPhase.Live || call.phase == CallPhase.Outgoing || call.phase == CallPhase.Joining),
+                    (call.phase == CallPhase.Live || call.phase == CallPhase.Joining || call.phase == CallPhase.Outgoing),
                 modifier = Modifier.align(Alignment.TopStart),
-                enter = if (reduced) EnterTransition.None else fadeIn(tween(160)),
-                exit = if (reduced) ExitTransition.None else fadeOut(tween(220)),
+                enter = AirdMotion.reveal(reduced),
+                exit = AirdMotion.hide(reduced),
             ) {
-                val videoCall = call.mode == "video"
-                Column(
-                    Modifier.statusBarsPadding().padding(start = 12.dp, top = 12.dp),
+                val seconds = if (call.connectedAt > 0L) ((now - call.connectedAt) / 1000).coerceAtLeast(0) else 0L
+                val duration = if (call.connectedAt > 0L) "%d:%02d".format(seconds / 60, seconds % 60) else ""
+                Row(
+                    Modifier.fillMaxWidth().statusBarsPadding().padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                            CallButton(
-                                glass,
-                                if (videoCall) Icons.Default.Phone else Icons.Default.Videocam,
-                                if (videoCall) "Switch to voice" else "Switch to video",
-                            ) {
-                                bumpControls()
-                                if (videoCall) {
-                                    CallController.setCallMode(context, false)
-                                } else if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-                                    CallController.setCallMode(context, true)
-                                } else {
-                                    cameraPermission.launch(Manifest.permission.CAMERA)
-                                }
-                            }
-                            Text(
-                                if (videoCall) "Voice" else "Video",
-                                color = onOverlay,
-                                fontSize = 11.sp,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
-                        }
-                        Column(
-                            Modifier.padding(start = 12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            CallButton(glass, Icons.Default.KeyboardArrowDown, "Minimize") {
-                                bumpControls()
-                                val activity = context as? MainActivity
-                                if (activity?.enterCallPip() != true) CallController.minimize()
-                            }
-                            Text(
-                                "Minimize",
-                                color = onOverlay,
-                                fontSize = 11.sp,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
+                    CallButton(glass, Icons.Default.KeyboardArrowDown, "Minimize") {
+                        bumpControls()
+                        CallController.minimize()
+                    }
+                    Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(peerName, color = onOverlay, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        if (duration.isNotEmpty()) {
+                            Text(duration, color = onOverlay.copy(alpha = 0.8f), fontSize = 12.sp)
                         }
                     }
-                    if (collapsed && tileFeed != null) {
-                        Column(
-                            Modifier.padding(top = 12.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                        ) {
-                            CallButton(
-                                glass,
-                                Icons.Default.Videocam,
-                                if (swapped) "Show video" else "Show your video",
-                            ) {
-                                CallController.restoreTile()
-                                bumpControls()
+                    TextButton(onClick = {
+                        bumpControls()
+                        menu = if (menu == "picture") "" else "picture"
+                    }) {
+                        Text("Picture", color = onOverlay, fontSize = 14.sp)
+                    }
+                }
+            }
+        }
+        if (menu == "audio") {
+            OptionSheet(
+                title = "Audio",
+                options = call.routes.map { route ->
+                    Option(
+                        id = route.id,
+                        title = route.name,
+                        detail = when (route.kind) {
+                            AudioKind.Bluetooth -> "Bluetooth"
+                            AudioKind.Wired -> "Wired"
+                            AudioKind.Usb -> "USB"
+                            else -> ""
+                        },
+                        selected = route.active,
+                    )
+                },
+                onDismiss = { menu = "" },
+                onPick = { option ->
+                    menu = ""
+                    val choice = CallDevices.audioOutputs(context, CallController.room()).firstOrNull { it.id == option.id }
+                        ?: return@OptionSheet
+                    CallController.chooseOutput(context, choice)
+                    bumpControls()
+                },
+            )
+        }
+        if (menu == "picture") {
+            OptionSheet(
+                title = "Picture",
+                options = listOf(
+                    Option("auto", "Auto", "Adapts", call.picture.mode == PictureMode.Auto),
+                    Option("saver", "Saver", "Uses less data", call.picture.mode == PictureMode.Saver),
+                    Option("clear", "Clear", "Sharper", call.picture.mode == PictureMode.Clear),
+                    Option("share", if (call.sharing) "Stop sharing" else "Share screen"),
+                ),
+                onDismiss = { menu = "" },
+                onPick = { option ->
+                    menu = ""
+                    if (option.id == "share") {
+                        if (call.sharing) {
+                            CallController.stopShare(context)
+                        } else {
+                            MainActivity.suppressPip = true
+                            (context as? MainActivity)?.updatePipParams()
+                            try {
+                                capture.launch(context.getSystemService(MediaProjectionManager::class.java).createScreenCaptureIntent())
+                            } catch (_: Exception) {
+                                MainActivity.suppressPip = false
+                                (context as? MainActivity)?.updatePipParams()
                             }
-                            Text(
-                                if (swapped) "Video" else "You",
-                                color = onOverlay,
-                                fontSize = 11.sp,
-                                modifier = Modifier.padding(top = 4.dp),
+                        }
+                    } else {
+                        CallController.setPicture(
+                            when (option.id) {
+                                "saver" -> PictureMode.Saver
+                                "clear" -> PictureMode.Clear
+                                else -> PictureMode.Auto
+                            },
+                        )
+                    }
+                },
+                footer = {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Noise suppression", style = MaterialTheme.typography.bodyLarge)
+                        }
+                        Switch(
+                            checked = call.picture.noiseSuppression,
+                            onCheckedChange = { CallController.setNoise(it) },
+                        )
+                    }
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun GroupStage(
+    participants: List<ParticipantVideo>,
+    pinned: String,
+    onPin: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val stage = participants.firstOrNull { it.identity == pinned }
+        ?: participants.firstOrNull { it.isSpeaking }
+        ?: participants.firstOrNull()
+    val strip = participants.filter { it.identity != stage?.identity }
+    Column(modifier) {
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            if (stage?.videoTrack != null) VideoSurface(stage.videoTrack, Modifier.fillMaxSize())
+            else Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) { Avatar(name = stage?.name ?: "Aird", size = 96.dp) }
+            if (stage?.isMuted == true) {
+                Icon(Icons.Default.MicOff, contentDescription = "Muted", tint = Color.White, modifier = Modifier.align(Alignment.BottomStart).padding(12.dp))
+            }
+        }
+        if (strip.isNotEmpty()) {
+            LazyRow(Modifier.fillMaxWidth().height(96.dp).padding(vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(strip, key = { it.identity }) { person ->
+                    val shape = RoundedCornerShape(12.dp)
+                    Box(
+                        Modifier
+                            .width(72.dp)
+                            .fillMaxHeight()
+                            .clip(shape)
+                            .then(if (person.isSpeaking) Modifier.border(2.dp, LocalAirdColors.current.online, shape) else Modifier)
+                            .clickable { onPin(person.identity) },
+                    ) {
+                        if (person.videoTrack != null) VideoSurface(person.videoTrack, Modifier.fillMaxSize(), corners = 12.dp)
+                        else Box(Modifier.fillMaxSize().background(Color(0xFF141F28)), contentAlignment = Alignment.Center) {
+                            Avatar(name = person.name, size = 36.dp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceRoster(people: List<ParticipantVideo>, modifier: Modifier = Modifier) {
+    LazyRow(modifier.fillMaxWidth().padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+        items(people, key = { it.identity }) { person ->
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Avatar(name = person.name, size = 72.dp, ring = if (person.isSpeaking) LocalAirdColors.current.online else null)
+                Text(person.name, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 6.dp).width(80.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun GroupVideoGrid(
+    participants: List<ParticipantVideo>,
+    modifier: Modifier = Modifier,
+) {
+    val onlineColor = LocalAirdColors.current.online
+    val columns = if (participants.size <= 4) 2 else 3
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(columns),
+        modifier = modifier.padding(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(participants, key = { it.identity }) { p ->
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(0.85f)
+                    .clip(RoundedCornerShape(16.dp))
+                    .then(
+                        if (p.isSpeaking) Modifier.border(2.5.dp, onlineColor, RoundedCornerShape(16.dp))
+                        else Modifier.border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(16.dp))
+                    )
+                    .background(Color(0xFF141F28)),
+            ) {
+                if (p.videoTrack != null) {
+                    VideoSurface(p.videoTrack, Modifier.fillMaxSize(), corners = 16.dp)
+                } else {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        Avatar(name = p.name, size = 64.dp)
+                    }
+                }
+
+                // Participant Name Tag Overlay
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(8.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.Black.copy(alpha = 0.65f))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = p.name,
+                            color = Color.White,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (p.isMuted) {
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                Icons.Default.MicOff,
+                                contentDescription = "Muted",
+                                tint = Color.Red.copy(alpha = 0.9f),
+                                modifier = Modifier.size(12.dp),
                             )
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun EnhancementsMenu(
+    open: Boolean,
+    noiseCancel: Boolean,
+    autoOpt: Boolean,
+    onDismiss: () -> Unit,
+    onToggleNoise: () -> Unit,
+    onToggleOpt: () -> Unit,
+) {
+    DropdownMenu(expanded = open, onDismissRequest = onDismiss) {
+        DropdownMenuItem(
+            text = { Text("LiveKit Features", fontWeight = FontWeight.Bold) },
+            onClick = {},
+            enabled = false,
+        )
+        DropdownMenuItem(
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Noise Cancellation")
+                    Spacer(Modifier.weight(1f))
+                    if (noiseCancel) {
+                        Icon(Icons.Default.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                    }
+                }
+            },
+            onClick = {
+                onToggleNoise()
+                onDismiss()
+            },
+        )
+        DropdownMenuItem(
+            text = {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("Auto Video Optimization")
+                    Spacer(Modifier.weight(1f))
+                    if (autoOpt) {
+                        Icon(Icons.Default.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
+                    }
+                }
+            },
+            onClick = {
+                onToggleOpt()
+                onDismiss()
+            },
+        )
     }
 }
 
@@ -545,61 +842,43 @@ fun CallBubble() {
     val peerName = call.peer.ifEmpty { "Aird" }
     Box(Modifier.fillMaxSize()) {
         Box(
-            Modifier.align(Alignment.TopEnd)
+            Modifier.align(Alignment.BottomEnd)
+                .navigationBarsPadding()
+                .padding(end = 16.dp, bottom = 72.dp)
                 .offset { IntOffset(bubble.x.roundToInt(), bubble.y.roundToInt()) }
-                .padding(top = 72.dp, end = 12.dp)
-                .size(width = 200.dp, height = 356.dp)
-                .background(Color.Black, RoundedCornerShape(20.dp)),
+                .size(width = 104.dp, height = 180.dp)
+                .clip(RoundedCornerShape(20.dp))
+                .background(Color.Black),
         ) {
-            if (feed != null) {
-                VideoSurface(
-                    feed,
-                    Modifier.fillMaxSize().pointerInput(feed) {
-                        var moved = 0f
-                        detectDragGestures(
-                            onDragStart = { moved = 0f },
-                            onDrag = { change, drag ->
-                                change.consume()
-                                moved += abs(drag.x) + abs(drag.y)
-                                CallController.moveBubble(bubble.x + drag.x, bubble.y + drag.y)
-                            },
-                            onDragEnd = { if (moved < 12f) CallController.expand() },
-                        )
+            val drag = Modifier.pointerInput(feed) {
+                var moved = 0f
+                detectDragGestures(
+                    onDragStart = { moved = 0f },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        moved += abs(dragAmount.x) + abs(dragAmount.y)
+                        val current = CallController.bubble.value
+                        CallController.moveBubble(current.x + dragAmount.x, current.y + dragAmount.y)
                     },
-                    corners = 20.dp,
+                    onDragEnd = { if (moved < 12f) CallController.expand() },
                 )
+            }
+            if (feed != null) {
+                VideoSurface(feed, Modifier.fillMaxSize().then(drag), corners = 20.dp)
             } else {
-                Box(
-                    Modifier.fillMaxSize().pointerInput(Unit) {
-                        var moved = 0f
-                        detectDragGestures(
-                            onDragStart = { moved = 0f },
-                            onDrag = { change, drag ->
-                                change.consume()
-                                moved += abs(drag.x) + abs(drag.y)
-                                CallController.moveBubble(bubble.x + drag.x, bubble.y + drag.y)
-                            },
-                            onDragEnd = { if (moved < 12f) CallController.expand() },
-                        )
-                    },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Avatar(name = peerName, size = 72.dp)
+                Box(Modifier.fillMaxSize().then(drag), contentAlignment = Alignment.Center) {
+                    Avatar(name = peerName, size = 48.dp)
                 }
             }
             Row(
-                Modifier.align(Alignment.BottomCenter).fillMaxWidth().background(MaterialTheme.colorScheme.scrim.copy(alpha = 0.6f)),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
+                Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                PressIconButton(onClick = CallController::toggleMute, modifier = Modifier.size(44.dp)) {
-                    Icon(if (call.muted) Icons.Default.MicOff else Icons.Default.Mic, contentDescription = "Mute", tint = Color.White)
+                PressIconButton(onClick = CallController::toggleMute, modifier = Modifier.size(32.dp).clip(CircleShape).background(Color.Black.copy(alpha = 0.55f))) {
+                    Icon(if (call.muted) Icons.Default.MicOff else Icons.Default.Mic, contentDescription = "Mute", tint = Color.White, modifier = Modifier.size(16.dp))
                 }
-                PressIconButton(onClick = { CallController.hangUp(context) }, modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Default.CallEnd, contentDescription = "End", tint = colors.danger)
-                }
-                IconButton(onClick = { CallController.expand() }, modifier = Modifier.size(44.dp)) {
-                    Icon(Icons.Default.OpenInFull, contentDescription = "Maximize", tint = Color.White)
+                PressIconButton(onClick = { CallController.hangUp(context) }, modifier = Modifier.size(32.dp).clip(CircleShape).background(colors.danger)) {
+                    Icon(Icons.Default.CallEnd, contentDescription = "End", tint = Color.White, modifier = Modifier.size(16.dp))
                 }
             }
         }
@@ -657,9 +936,24 @@ private fun IncomingKind(video: Boolean) {
 }
 
 @Composable
-private fun CallButton(color: Color, icon: ImageVector, label: String, onClick: () -> Unit) {
-    PressIconButton(onClick = onClick, modifier = Modifier.size(48.dp).clip(CircleShape).background(color)) {
+private fun CallButton(color: Color, icon: ImageVector, label: String, size: Dp = 48.dp, onClick: () -> Unit) {
+    PressIconButton(onClick = onClick, modifier = Modifier.size(size).clip(CircleShape).background(color)) {
         Icon(icon, contentDescription = label, tint = Color.White)
+    }
+}
+
+@Composable
+private fun CallControl(color: Color, icon: ImageVector, label: String, labelColor: Color, onClick: () -> Unit) {
+    Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.width(68.dp)) {
+        CallButton(color, icon, label, 56.dp, onClick)
+        Text(
+            label,
+            color = labelColor,
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(top = 4.dp),
+        )
     }
 }
 
@@ -672,13 +966,7 @@ private fun FadingStatus(text: String, modifier: Modifier = Modifier, color: Col
     AnimatedContent(
         targetState = shown,
         modifier = modifier,
-        transitionSpec = {
-            if (reduced) {
-                ContentTransform(EnterTransition.None, ExitTransition.None, sizeTransform = null)
-            } else {
-                ContentTransform(fadeIn(tween(200)), fadeOut(tween(180)), sizeTransform = null)
-            }
-        },
+        transitionSpec = { AirdMotion.through(reduced) },
         label = "callStatus",
     ) { value ->
         if (value.isNotEmpty()) Text(value, color = color, fontSize = fontSize)
@@ -697,7 +985,11 @@ private fun VideoSurface(
     val call by CallController.snapshot.collectAsState()
     val localVideo by CallController.localVideo.collectAsState()
     val screenVideo by CallController.screenVideo.collectAsState()
+    val room = CallController.room()
     val radiusPx = with(LocalDensity.current) { corners.toPx() }
+    val visibility = remember(track) { ComposeVideoVisibility() }
+    var renderer by remember { mutableStateOf<TextureViewRenderer?>(null) }
+    var boundTrack by remember { mutableStateOf<VideoTrack?>(null) }
 
     val shouldMirror = remember(track, mirror, call.cameraId, localVideo, screenVideo) {
         if (mirror != null) {
@@ -725,68 +1017,100 @@ private fun VideoSurface(
         RendererCommon.ScalingType.SCALE_ASPECT_FILL
     }
 
+    fun bindTrack(view: TextureViewRenderer, next: VideoTrack) {
+        if (boundTrack === next) return
+        boundTrack?.removeRenderer(view)
+        boundTrack = next
+        if (next is RemoteVideoTrack) next.addRenderer(view, visibility)
+        else next.addRenderer(view)
+    }
+
+    DisposableEffect(track, visibility) {
+        onDispose {
+            visibility.onDispose()
+            renderer?.let { view -> boundTrack?.removeRenderer(view) }
+            boundTrack = null
+        }
+    }
+
+    if (room == null) {
+        Box(modifier.background(Color.Black))
+        return
+    }
+
     AndroidView(
-        modifier = modifier,
+        modifier = modifier.onGloballyPositioned { visibility.onGloballyPositioned(it) },
         factory = { ctx ->
             TextureViewRenderer(ctx).apply {
                 layoutParams = ViewGroup.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT)
+                room.initVideoRenderer(this)
+                setEnableHardwareScaler(false)
+                setScalingType(scalingType)
+                setMirror(shouldMirror)
+                applyCorners(radiusPx)
                 addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ -> v.invalidateOutline() }
-                tag = RenderBinding()
+                bindTrack(this, track)
+                renderer = this
             }
         },
         update = { view ->
-            val binding = view.tag as? RenderBinding ?: RenderBinding().also { view.tag = it }
-            if (!binding.ready) {
-                val live = CallController.room()
-                if (live != null) {
-                    live.initVideoRenderer(view)
-                    view.setEnableHardwareScaler(false)
-                    binding.ready = true
-                }
-            }
             view.applyCorners(radiusPx)
-            if (!binding.ready) return@AndroidView
             view.setScalingType(scalingType)
             view.setMirror(shouldMirror)
-            if (binding.track !== track) {
-                binding.track?.removeRenderer(view)
-                track.addRenderer(view)
-                binding.track = track
-            }
+            bindTrack(view, track)
+            renderer = view
         },
         onRelease = { view ->
-            val binding = view.tag as? RenderBinding
-            binding?.track?.removeRenderer(view)
-            binding?.track = null
-            try {
-                view.clearImage()
-                view.release()
-            } catch (_: Exception) {
-            }
+            boundTrack?.removeRenderer(view)
+            boundTrack = null
+            view.release()
+            if (renderer === view) renderer = null
         },
     )
 }
 
-private class RenderBinding(var ready: Boolean = false, var track: VideoTrack? = null)
+/** Compose-aware visibility so LiveKit adaptiveStream actually starts remote video. */
+private class ComposeVideoVisibility : VideoSinkVisibility() {
+    private var coordinates: LayoutCoordinates? = null
+    private var lastVisible = false
+    private var lastSize = Track.Dimensions(0, 0)
 
-private class RoundOutline(var radius: Float) : ViewOutlineProvider() {
-    override fun getOutline(view: View, outline: Outline) {
-        if (view.width == 0 || view.height == 0) return
-        outline.setRoundRect(0, 0, view.width, view.height, radius)
+    override fun isVisible(): Boolean {
+        val coords = coordinates ?: return false
+        return coords.isAttached && coords.size.width != 0 && coords.size.height != 0
+    }
+
+    override fun size(): Track.Dimensions {
+        val coords = coordinates ?: return Track.Dimensions(0, 0)
+        return Track.Dimensions(coords.size.width, coords.size.height)
+    }
+
+    fun onGloballyPositioned(layoutCoordinates: LayoutCoordinates) {
+        coordinates = layoutCoordinates
+        val visible = isVisible()
+        val nextSize = size()
+        if (lastVisible != visible || lastSize != nextSize) notifyChanged()
+        lastVisible = visible
+        lastSize = nextSize
+    }
+
+    fun onDispose() {
+        if (coordinates == null) return
+        coordinates = null
+        notifyChanged()
     }
 }
 
-private fun TextureViewRenderer.applyCorners(radiusPx: Float) {
+private fun View.applyCorners(radiusPx: Float) {
     if (radiusPx <= 0f) {
         clipToOutline = false
+        outlineProvider = ViewOutlineProvider.BACKGROUND
         return
     }
-    val existing = outlineProvider as? RoundOutline
-    if (existing == null) {
-        outlineProvider = RoundOutline(radiusPx)
-    } else {
-        existing.radius = radiusPx
-    }
     clipToOutline = true
-    invalidateOutline()
+    outlineProvider = object : ViewOutlineProvider() {
+        override fun getOutline(view: View, outline: Outline) {
+            outline.setRoundRect(0, 0, view.width, view.height, radiusPx)
+        }
+    }
 }

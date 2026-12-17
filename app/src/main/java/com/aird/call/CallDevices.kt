@@ -9,6 +9,8 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import com.aird.model.AudioKind
+import com.aird.model.AudioRoute
 import com.twilio.audioswitch.AudioDevice
 import io.livekit.android.audio.AudioSwitchHandler
 import io.livekit.android.room.Room
@@ -34,6 +36,8 @@ object CallDevices {
     private var userLocked = false
     private var locked: DeviceChoice? = null
     private var appliedId = ""
+    var lastMicId: String = ""
+        private set
     private var repairs = 0
     private var raisedVolume = false
     private var listening = false
@@ -93,11 +97,22 @@ object CallDevices {
         return numberDuplicates(found.distinctBy { it.id })
     }
 
-    fun outputKey(choice: DeviceChoice): String = when (kindOfId(choice.id)) {
-        "speaker" -> "speaker"
-        "earpiece" -> "earpiece"
-        else -> "headset"
+    fun outputKey(choice: DeviceChoice): String = kindOfId(choice.id).ifBlank { "speaker" }
+
+    fun routes(context: Context, room: Room?): List<AudioRoute> {
+        return audioOutputs(context, room).map { choice ->
+            val kind = when (kindOfId(choice.id)) {
+                "speaker" -> AudioKind.Speaker
+                "earpiece" -> AudioKind.Earpiece
+                "wired" -> AudioKind.Wired
+                "usb" -> AudioKind.Usb
+                else -> AudioKind.Bluetooth
+            }
+            AudioRoute(id = choice.id, kind = kind, name = choice.label, active = choice.id == appliedId)
+        }
     }
+
+    fun appliedKind(): String = kindOfId(appliedId)
 
     fun hint(choice: DeviceChoice): String = when (outputKey(choice)) {
         "speaker" -> "Speaker"
@@ -108,7 +123,7 @@ object CallDevices {
     /** Headset if one is connected, otherwise speaker for video and for tablets, otherwise the earpiece. */
     fun defaultOutput(context: Context, video: Boolean): DeviceChoice {
         val outputs = audioOutputs(context, roomRef)
-        val headset = outputs.firstOrNull { outputKey(it) == "headset" }
+        val headset = outputs.firstOrNull { outputKey(it) == "bluetooth" || outputKey(it) == "wired" || outputKey(it) == "usb" }
         if (headset != null) return headset
         if (video || outputs.none { outputKey(it) == "earpiece" }) {
             return outputs.firstOrNull { outputKey(it) == "speaker" } ?: DeviceChoice("speaker", "Speaker")
@@ -131,11 +146,10 @@ object CallDevices {
         handler.forceHandleAudioRouting = false
         val speaker = AudioDevice.Speakerphone::class.java
         val earpiece = AudioDevice.Earpiece::class.java
-        val handsFree = listOf(AudioDevice.BluetoothHeadset::class.java, AudioDevice.WiredHeadset::class.java)
         handler.preferredDeviceList = if (speakerDefault) {
-            handsFree + speaker + earpiece
+            listOf(speaker, earpiece)
         } else {
-            handsFree + earpiece + speaker
+            listOf(earpiece, speaker)
         }
     }
 
@@ -276,8 +290,10 @@ object CallDevices {
 
         val kind = kindOfId(choice.id)
         val isSpeaker = (kind == "speaker")
+        // Record the choice before Telecom echoes the route, or that echo replaces it.
+        appliedId = choice.id
 
-        AirdTelecom.setSpeaker(isSpeaker)
+        AirdTelecom.setRoute(kind)
 
         @Suppress("DEPRECATION")
         audio.isSpeakerphoneOn = isSpeaker
@@ -298,10 +314,8 @@ object CallDevices {
             }
             @Suppress("DEPRECATION")
             audio.isSpeakerphoneOn = isSpeaker
-            appliedId = choice.id
         } else {
             applyLegacy(audio, roomRef, choice)
-            appliedId = choice.id
         }
     }
 
@@ -374,9 +388,16 @@ object CallDevices {
         val module = room?.lkObjects?.audioDeviceModule as? JavaAudioDeviceModule ?: return
         val wanted = inputKind(output.type)
         val inputs = audio.getDevices(AudioManager.GET_DEVICES_INPUTS)
-        val match = inputs.firstOrNull { inputKind(it.type) == wanted }
+        val name = output.productName?.toString()?.trim().orEmpty()
+        val address = if (Build.VERSION.SDK_INT >= 28) output.address.orEmpty() else ""
+        val typed = inputs.filter { inputKind(it.type) == wanted }
+        val named = typed.filter { name.isNotEmpty() && it.productName?.toString()?.trim() == name }
+        val match = typed.firstOrNull { address.isNotEmpty() && Build.VERSION.SDK_INT >= 28 && it.address == address }
+            ?: named.singleOrNull()
+            ?: typed.firstOrNull()
             ?: inputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
             ?: return
+        lastMicId = match.id.toString()
         try {
             module.setPreferredInputDevice(match)
         } catch (_: Exception) {
@@ -416,9 +437,13 @@ object CallDevices {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             commToken = Api31.listen(audio, executor) { device ->
                 if (!session) return@listen
-                val wanted = kindOfId(locked?.id ?: appliedId)
+                val chosen = locked?.id ?: appliedId
+                val wanted = kindOfId(chosen)
                 val now = device?.type?.let { kindOf(it) }.orEmpty()
-                if (wanted.isNotEmpty() && now != wanted) scheduleRepair()
+                val wantedId = chosen.substringAfterLast(":").toIntOrNull()
+                val headset = wanted == "bluetooth" || wanted == "wired" || wanted == "usb"
+                val otherHeadset = headset && now == wanted && wantedId != null && device != null && device.id != wantedId
+                if ((wanted.isNotEmpty() && now != wanted) || otherHeadset) scheduleRepair()
             }
         }
         listening = true
@@ -509,8 +534,8 @@ object CallDevices {
         return when (kind) {
             "speaker" -> "Speaker"
             "earpiece" -> "Earpiece"
-            "wired" -> "Wired headset"
-            "usb" -> if (name.isNotEmpty()) name else "USB audio"
+            "wired" -> name.ifBlank { "Wired headset" }
+            "usb" -> name.ifBlank { "USB" }
             "hdmi" -> "HDMI"
             else -> name.ifBlank { "Bluetooth" }
         }

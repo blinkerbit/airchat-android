@@ -168,12 +168,20 @@ object AirdTelecom {
         onMain { connection?.setActive() }
     }
 
-    fun setSpeaker(speakerOn: Boolean) {
+    fun setRoute(kind: String) {
         onMain {
-            val route = if (speakerOn) CallAudioState.ROUTE_SPEAKER else CallAudioState.ROUTE_EARPIECE
+            val route = when (kind) {
+                "speaker" -> CallAudioState.ROUTE_SPEAKER
+                "bluetooth" -> CallAudioState.ROUTE_BLUETOOTH
+                "wired", "usb" -> CallAudioState.ROUTE_WIRED_HEADSET
+                "earpiece" -> CallAudioState.ROUTE_EARPIECE
+                else -> return@onMain
+            }
             connection?.setAudioRoute(route)
         }
     }
+
+    fun setSpeaker(speakerOn: Boolean) = setRoute(if (speakerOn) "speaker" else "earpiece")
 
     fun drop(call: Connection) {
         if (connection === call) connection = null
@@ -228,8 +236,14 @@ private class AirdCallConnection(
     override fun onCallAudioStateChanged(state: CallAudioState?) {
         super.onCallAudioStateChanged(state)
         if (state == null) return
-        val isSpeaker = state.route == CallAudioState.ROUTE_SPEAKER
-        CallController.onTelecomAudioRouteChanged(app, isSpeaker)
+        val kind = when (state.route) {
+            CallAudioState.ROUTE_SPEAKER -> "speaker"
+            CallAudioState.ROUTE_BLUETOOTH -> "bluetooth"
+            CallAudioState.ROUTE_WIRED_HEADSET -> "wired"
+            CallAudioState.ROUTE_EARPIECE -> "earpiece"
+            else -> return
+        }
+        CallController.onTelecomAudioRouteChanged(app, kind)
     }
 
     fun release(cause: Int) {

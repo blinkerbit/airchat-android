@@ -1,4 +1,4 @@
--keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*
+-keepattributes Signature,InnerClasses,EnclosingMethod,*Annotation*,JavascriptInterface
 
 -keep class io.livekit.** { *; }
 -keep class org.webrtc.** { *; }
@@ -13,3 +13,9 @@
 -keepclasseswithmembers class * {
     kotlinx.serialization.KSerializer serializer(...);
 }
+
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
+-keep class com.aird.ui.PasskeyBridge { *; }

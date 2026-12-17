@@ -15,6 +15,9 @@ class BootReceiver : BroadcastReceiver() {
         } catch (_: Exception) {
             null
         }
+        if (com.aird.transfer.CameraBackup.Prefs(context).enabled) {
+            com.aird.transfer.CameraBackup.schedule(context)
+        }
         if (cookie.isNullOrBlank()) return
         try {
             ContextCompat.startForegroundService(context, Intent(context, AirdConnectionService::class.java))

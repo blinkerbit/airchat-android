@@ -11,12 +11,18 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.Ringtone
 import android.media.RingtoneManager
+import android.media.ToneGenerator
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import android.os.Build
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.aird.AirdConnectionService
+import com.aird.designsystem.effects.SoundFx
+import com.aird.model.AudioRoute
+import com.aird.model.CallChrome
+import com.aird.model.Picture
+import com.aird.model.PictureMode
 import com.aird.AppForeground
 import com.aird.InternalLaunch
 import com.aird.MainActivity
@@ -32,9 +38,11 @@ import io.livekit.android.events.collect
 import io.livekit.android.room.Room
 import android.telecom.DisconnectCause
 import io.livekit.android.room.participant.BackupVideoCodec
+import io.livekit.android.room.participant.ConnectionQuality
 import io.livekit.android.room.participant.VideoTrackPublishDefaults
 import io.livekit.android.room.participant.VideoTrackPublishOptions
 import io.livekit.android.room.track.CameraPosition
+import io.livekit.android.room.track.LocalAudioTrackOptions
 import io.livekit.android.room.track.LocalVideoTrack
 import io.livekit.android.room.track.LocalVideoTrackOptions
 import io.livekit.android.room.track.Track
@@ -75,6 +83,20 @@ data class CallSnapshot(
     val output: String = "",
     val routeHint: String = "",
     val meet: Boolean = false,
+    val chrome: CallChrome = CallChrome.Full,
+    val picture: Picture = Picture(),
+    val routes: List<AudioRoute> = emptyList(),
+    val pinned: String = "",
+    val connectedAt: Long = 0L,
+)
+
+data class ParticipantVideo(
+    val identity: String,
+    val name: String,
+    val videoTrack: VideoTrack? = null,
+    val isLocal: Boolean = false,
+    val isSpeaking: Boolean = false,
+    val isMuted: Boolean = false,
 )
 
 data class Drag(val x: Float = 0f, val y: Float = 0f)
@@ -89,6 +111,15 @@ object CallController {
     val localVideo: StateFlow<VideoTrack?> = _localVideo
     private val _screenVideo = MutableStateFlow<VideoTrack?>(null)
     val screenVideo: StateFlow<VideoTrack?> = _screenVideo
+    private val _participants = MutableStateFlow<List<ParticipantVideo>>(emptyList())
+    val participants: StateFlow<List<ParticipantVideo>> = _participants
+
+    private val _noiseCancellation = MutableStateFlow(true)
+    val noiseCancellation: StateFlow<Boolean> = _noiseCancellation
+
+    private val _autoOptimization = MutableStateFlow(true)
+    val autoOptimization: StateFlow<Boolean> = _autoOptimization
+
     private val _swapped = MutableStateFlow(false)
     val swapped: StateFlow<Boolean> = _swapped
     private val _tileCollapsed = MutableStateFlow(false)
@@ -103,10 +134,8 @@ object CallController {
     val backgroundOnly: StateFlow<Boolean> = _backgroundOnly
 
     private const val RING_WINDOW_MS = 47_000L
-    // The server calls it missed at 47s. This only covers a lost server event.
     private const val OUTGOING_WINDOW_MS = 52_000L
     private val _micNeeded = MutableStateFlow(false)
-    /** True while an answer waits for the microphone permission prompt. */
     val micNeeded: StateFlow<Boolean> = _micNeeded
     private var answerWithCamera = false
     @Volatile private var app: Context? = null
@@ -127,8 +156,49 @@ object CallController {
     private const val MEDIA_TRIES = 3
     private var routeHintGeneration = 0
     private var shareTrack: LocalVideoTrack? = null
+    private var savedPicture = Picture()
+    private var badStreak = 0
+    private var goodStreak = 0
+    private var metered = false
 
     fun room(): Room? = room
+
+    fun toggleNoiseCancellation() {
+        setNoise(!_snapshot.value.picture.noiseSuppression)
+    }
+
+    fun setNoise(on: Boolean) {
+        savedPicture = savedPicture.copy(noiseSuppression = on)
+        _noiseCancellation.value = on
+        _snapshot.value = _snapshot.value.copy(picture = savedPicture)
+        val live = room ?: return
+        live.audioTrackCaptureDefaults = io.livekit.android.room.track.LocalAudioTrackOptions(noiseSuppression = on)
+        scope.launch {
+            if (_snapshot.value.muted) return@launch
+            try {
+                live.localParticipant.setMicrophoneEnabled(false)
+                live.localParticipant.setMicrophoneEnabled(true)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    fun setPicture(mode: PictureMode) {
+        val rung = if (mode == PictureMode.Auto) PictureControl.ceilingIndex(metered) else savedPicture.rung
+        savedPicture = savedPicture.copy(mode = mode, rung = rung)
+        _snapshot.value = _snapshot.value.copy(picture = savedPicture)
+        val live = room ?: return
+        scope.launch { PictureControl.write(live, savedPicture, metered) }
+    }
+
+    fun pin(identity: String) {
+        val current = _snapshot.value.pinned
+        _snapshot.value = _snapshot.value.copy(pinned = if (current == identity) "" else identity)
+    }
+
+    fun toggleAutoOptimization() {
+        _autoOptimization.value = !_autoOptimization.value
+    }
 
     fun moveTile(x: Float, y: Float) {
         _tile.value = Drag(x, y)
@@ -150,10 +220,17 @@ object CallController {
         _bubble.value = Drag(x, y)
     }
 
+    private fun resetCallChrome() {
+        _swapped.value = false
+        _tileCollapsed.value = false
+        _tile.value = Drag()
+        _bubble.value = Drag()
+        _backgroundOnly.value = false
+    }
+
     fun hasMicrophone(context: Context): Boolean =
         ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    /** Result of the permission prompt. Without a microphone we still join, muted. */
     fun microphoneAnswered(context: Context, granted: Boolean) {
         if (!_micNeeded.value) return
         _micNeeded.value = false
@@ -179,7 +256,6 @@ object CallController {
                 val current = _snapshot.value
                 if (current.phase != CallPhase.Idle) {
                     if (current.conversationId == conv) return
-                    // Already on a call. Tell the other caller now instead of leaving them ringing.
                     if (conv.isNotEmpty()) signal("call_decline", conv, callId)
                     silence(callId)
                     shade(context, missedTitle(data.optString("mode")), data.optString("from", "Aird"), conv)
@@ -187,6 +263,7 @@ object CallController {
                 }
                 val mode = if (data.optString("mode") == "video") "video" else "audio"
                 val peerName = data.optString("from", "Incoming call")
+                resetCallChrome()
                 _snapshot.value = CallSnapshot(
                     CallPhase.Incoming,
                     conv,
@@ -254,7 +331,6 @@ object CallController {
                 }
             }
             "call_answered" -> {
-                // Another device of ours picked up. This one stops ringing quietly.
                 silence(callId)
                 val current = _snapshot.value
                 if (current.phase != CallPhase.Incoming || !same(current, conv)) return
@@ -263,7 +339,6 @@ object CallController {
             }
             "call_end", "call_ended" -> {
                 val current = _snapshot.value
-                // Remember it so a late or replayed invite for this call never rings.
                 silence(callId)
                 if (!same(current, conv)) return
                 when (current.phase) {
@@ -283,22 +358,30 @@ object CallController {
         return true
     }
 
-    /**
-     * Confirm the call is still live on the server, then stop ringing if the
-     * caller gave up before this invite reached us. Also stop after the ring
-     * window so a lost end event can never leave a call ringing.
-     */
+    private suspend fun ringStillLive(context: Context, conv: String, callId: String): Boolean? {
+        val response = try {
+            AirdHttp.get(context, "/api/chat/call-ring")
+        } catch (err: Exception) {
+            if (err is kotlinx.coroutines.CancellationException) throw err
+            return null
+        }
+        if (!response.ok) return null
+        val ring = response.json().optJSONObject("ring")
+        val ringId = ring?.optString("call_id").orEmpty()
+        return ring != null &&
+            ring.optString("conversation_id") == conv &&
+            (callId.isEmpty() || ringId.isEmpty() || ringId == callId)
+    }
+
     private fun watchInvite(context: Context, conv: String, callId: String) {
         scope.launch {
             try {
-                val response = AirdHttp.get(context, "/api/chat/call-ring")
-                if (response.ok) {
-                    val ring = response.json().optJSONObject("ring")
-                    val ringId = ring?.optString("call_id").orEmpty()
-                    val live = ring != null &&
-                        ring.optString("conversation_id") == conv &&
-                        (callId.isEmpty() || ringId.isEmpty() || ringId == callId)
-                    if (!live) {
+                val first = ringStillLive(context, conv, callId)
+                if (first == false) {
+                    delay(1_500)
+                    val current = _snapshot.value
+                    if (current.phase != CallPhase.Incoming || current.callId != callId) return@launch
+                    if (ringStillLive(context, conv, callId) == false) {
                         dropIfDead(context, conv, callId)
                         return@launch
                     }
@@ -319,6 +402,7 @@ object CallController {
             return
         }
         if (current.phase != CallPhase.Idle) return
+        resetCallChrome()
         _snapshot.value = CallSnapshot(
             phase = CallPhase.Incoming,
             conversationId = conversationId,
@@ -330,7 +414,6 @@ object CallController {
         ring(context)
     }
 
-    /** After the socket comes back: ring if the call is still live, else show a missed notice. */
     fun recover(context: Context) {
         app = context.applicationContext
         scope.launch {
@@ -361,6 +444,7 @@ object CallController {
         val started = generation
         val route = CallDevices.defaultOutput(context, video = true)
         val routeKey = CallDevices.outputKey(route)
+        resetCallChrome()
         _snapshot.value = CallSnapshot(
             phase = CallPhase.Joining,
             peer = title.ifBlank { "Meeting" },
@@ -407,6 +491,7 @@ object CallController {
         val startedIn = generation
         val route = CallDevices.defaultOutput(context, video = mode == "video")
         val routeKey = CallDevices.outputKey(route)
+        resetCallChrome()
         _snapshot.value = CallSnapshot(
             phase = CallPhase.Outgoing,
             conversationId = conversationId,
@@ -419,6 +504,8 @@ object CallController {
             playbackId = route.id,
         )
         AirdTelecom.reportOutgoing(context, peer, mode == "video")
+        CallDevices.play(context, null, route, lock = false)
+        startRingback()
         scope.launch {
             try {
                 val response = AirdHttp.send(
@@ -444,7 +531,6 @@ object CallController {
         }
     }
 
-    /** Nobody picked up. Hang up for the caller and stop the other ring. */
     private fun watchOutgoing(context: Context, startedIn: Int, callId: String) {
         scope.launch {
             delay(OUTGOING_WINDOW_MS)
@@ -460,7 +546,6 @@ object CallController {
         val current = _snapshot.value
         if (current.phase != CallPhase.Incoming) return
         if (!micChecked && !hasMicrophone(context)) {
-            // Ask first. Joining without the permission used to fail the whole call.
             answerWithCamera = withCamera
             _micNeeded.value = true
             launchIncomingCallActivity(context)
@@ -528,6 +613,7 @@ object CallController {
     fun hangUp(context: Context) {
         val current = _snapshot.value
         if (current.phase == CallPhase.Idle) return
+        if (current.phase != CallPhase.Incoming) SoundFx.playHangup(context)
         if (current.phase == CallPhase.Incoming) {
             decline(context)
             return
@@ -543,6 +629,7 @@ object CallController {
         scope.launch {
             try {
                 room?.localParticipant?.setMicrophoneEnabled(enabled)
+                syncParticipants()
             } catch (_: Exception) {
             }
         }
@@ -553,22 +640,33 @@ object CallController {
         val onSpeaker = _snapshot.value.speaker || _snapshot.value.output == "speaker"
         val next = if (onSpeaker) {
             outputs.firstOrNull { CallDevices.outputKey(it) == "earpiece" }
-                ?: outputs.firstOrNull { CallDevices.outputKey(it) == "headset" }
+                ?: outputs.firstOrNull {
+                    val key = CallDevices.outputKey(it)
+                    key == "bluetooth" || key == "wired" || key == "usb"
+                }
         } else {
             outputs.firstOrNull { CallDevices.outputKey(it) == "speaker" }
         } ?: return
         chooseOutput(context, next)
     }
 
-    fun onTelecomAudioRouteChanged(context: Context, isSpeaker: Boolean) {
-        val currentIsSpeaker = _snapshot.value.speaker || _snapshot.value.output == "speaker"
-        if (currentIsSpeaker != isSpeaker) {
-            val targetKey = if (isSpeaker) "speaker" else "earpiece"
-            val choice = CallDevices.audioOutputs(context, room).firstOrNull { CallDevices.outputKey(it) == targetKey }
-                ?: DeviceChoice(targetKey, targetKey.replaceFirstChar { it.uppercase() })
-            chooseOutput(context, choice)
+    fun onTelecomAudioRouteChanged(context: Context, route: String) {
+        val applied = telecomKind(CallDevices.appliedKind())
+        val reported = telecomKind(route)
+        if (reported.isEmpty() || reported == applied) return
+        if (applied == "bluetooth" || applied == "wired") {
+            if (reported == "earpiece" || reported == "speaker") return
         }
+        val current = telecomKind(_snapshot.value.output)
+        if (current == "bluetooth" || current == "wired") {
+            if (reported == "earpiece" || reported == "speaker") return
+        }
+        val choice = CallDevices.audioOutputs(context, room).firstOrNull { telecomKind(CallDevices.outputKey(it)) == reported }
+            ?: return
+        chooseOutput(context, choice)
     }
+
+    private fun telecomKind(kind: String): String = if (kind == "usb") "wired" else kind
 
     private fun showRoute(context: Context, choice: DeviceChoice) {
         val key = CallDevices.outputKey(choice)
@@ -577,7 +675,9 @@ object CallController {
             speaker = key == "speaker",
             output = key,
             playbackId = choice.id,
+            microphoneId = CallDevices.lastMicId,
             routeHint = CallDevices.hint(choice),
+            routes = CallDevices.routes(context, room),
         )
         updateProximity(context)
         scope.launch {
@@ -606,10 +706,9 @@ object CallController {
             enableCamera -> true
             else -> current.cameraOn
         }
-        if (current.mode == mode && current.cameraOn == cameraOn) return
         var next = current.copy(mode = mode, cameraOn = cameraOn)
         CallDevices.noteCallVideo(video)
-        if (video && current.output != "headset") {
+        if (video && current.output != "bluetooth" && current.output != "wired" && current.output != "usb") {
             val choice = CallDevices.defaultOutput(context, video = true)
             CallDevices.play(context, room, choice, lock = false)
             val key = CallDevices.outputKey(choice)
@@ -625,7 +724,12 @@ object CallController {
             try {
                 if (!cameraOn) _localVideo.value = null
                 room?.localParticipant?.setCameraEnabled(cameraOn)
-                syncLocalVideo(cameraOn = cameraOn)
+                // Retry syncing camera tracks as hardware initializes
+                repeat(6) {
+                    delay(200)
+                    syncLocalVideo(cameraOn = cameraOn)
+                    syncRemoteVideo()
+                }
             } catch (_: Exception) {
             }
         }
@@ -646,7 +750,10 @@ object CallController {
         scope.launch {
             try {
                 room?.localParticipant?.setCameraEnabled(next)
-                syncLocalVideo(cameraOn = next)
+                repeat(5) {
+                    delay(200)
+                    syncLocalVideo(cameraOn = next)
+                }
             } catch (_: Exception) {
             }
         }
@@ -734,6 +841,7 @@ object CallController {
                 shareTrack = track
                 _screenVideo.value = track
                 _snapshot.value = _snapshot.value.copy(sharing = true)
+                syncParticipants(active)
             } catch (_: Exception) {
                 shareTrack = null
                 _snapshot.value = _snapshot.value.copy(sharing = false, status = "Screen share failed")
@@ -755,25 +863,30 @@ object CallController {
                 }
             }
             ProjectionService.stop(context)
+            syncParticipants()
         }
     }
 
     fun minimize() {
         _backgroundOnly.value = false
-        _snapshot.value = _snapshot.value.copy(minimized = true)
+        _snapshot.value = _snapshot.value.copy(minimized = true, chrome = CallChrome.Float)
     }
 
     fun hideBackground() {
         _backgroundOnly.value = true
-        _snapshot.value = _snapshot.value.copy(minimized = true)
+        _snapshot.value = _snapshot.value.copy(minimized = true, chrome = CallChrome.Float)
     }
 
     fun expand() {
         _backgroundOnly.value = false
-        _snapshot.value = _snapshot.value.copy(minimized = false)
+        _snapshot.value = _snapshot.value.copy(minimized = false, chrome = CallChrome.Full)
     }
 
-    /** Cellular and other metered links. Wi-Fi and ethernet stay on the sharper HD profile. */
+    fun markSystemPip() {
+        if (_snapshot.value.phase == CallPhase.Idle) return
+        _snapshot.value = _snapshot.value.copy(chrome = CallChrome.SystemPip, minimized = false)
+    }
+
     private fun meteredNetwork(context: Context): Boolean {
         val manager = context.getSystemService(ConnectivityManager::class.java) ?: return false
         val caps = manager.getNetworkCapabilities(manager.activeNetwork) ?: return false
@@ -786,29 +899,32 @@ object CallController {
         return !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)
     }
 
-    /**
-     * One hardware H.264 stream. Simulcast VP8 was uploading several layers at once and
-     * the default encoder kept 30 fps by shrinking the picture, which is why the same
-     * link looked soft next to a single-stream call.
-     */
     private fun callRoomOptions(context: Context): RoomOptions {
-        val metered = meteredNetwork(context)
-        val capture = if (metered) VideoCaptureParameter(960, 540, 15) else VideoCaptureParameter(1280, 720, 24)
-        val encoding = if (metered) VideoEncoding(900_000, 15) else VideoEncoding(2_000_000, 24)
+        metered = meteredNetwork(context)
+        if (savedPicture.mode == PictureMode.Auto) {
+            savedPicture = savedPicture.copy(rung = PictureControl.ceilingIndex(metered))
+        }
+        val capture = PictureControl.capture(savedPicture, metered)
+        val profile = PictureControl.profile(savedPicture, metered)
+        val encoding = VideoEncoding(profile.bitrate, profile.fps)
         return RoomOptions(
-            adaptiveStream = false,
+            adaptiveStream = true,
             dynacast = true,
-            videoTrackCaptureDefaults = LocalVideoTrackOptions(captureParams = capture),
+            audioTrackCaptureDefaults = LocalAudioTrackOptions(noiseSuppression = savedPicture.noiseSuppression),
+            videoTrackCaptureDefaults = LocalVideoTrackOptions(
+                captureParams = capture,
+                position = CameraPosition.FRONT,
+            ),
             videoTrackPublishDefaults = VideoTrackPublishDefaults(
                 videoEncoding = encoding,
-                simulcast = false,
+                simulcast = true,
                 videoCodec = VideoCodec.H264.codecName,
                 backupCodec = BackupVideoCodec(
                     codec = VideoCodec.VP8.codecName,
                     encoding = encoding,
-                    simulcast = false,
+                    simulcast = true,
                 ),
-                degradationPreference = RtpParameters.DegradationPreference.MAINTAIN_RESOLUTION,
+                degradationPreference = RtpParameters.DegradationPreference.BALANCED,
             ),
         )
     }
@@ -848,7 +964,6 @@ object CallController {
             }
             return
         }
-        // A blocked microphone or camera must not fail the call. Join listen-only instead.
         var hint = ""
         val micOn = hasMicrophone(context) && try {
             next.localParticipant.setMicrophoneEnabled(true)
@@ -888,12 +1003,70 @@ object CallController {
                 if (_snapshot.value.routeHint == hint) _snapshot.value = _snapshot.value.copy(routeHint = "")
             }
         }
+        if (cameraOn) PictureControl.write(next, savedPicture, metered)
+        _snapshot.value = _snapshot.value.copy(picture = savedPicture, routes = CallDevices.routes(context, next))
         CallDevices.reapply(context, next)
         if (generation != gen || _snapshot.value.phase == CallPhase.Idle) return
         AirdConnectionService.showInCall(context, _snapshot.value.peer.ifEmpty { "Aird Chat" }, video, cameraOn)
         syncLocalVideo(next, cameraOn)
+        syncRemoteVideo(next)
         watchLocalVideo(next, gen)
         if (next.remoteParticipants.isNotEmpty()) markConnected(context)
+    }
+
+    private fun syncParticipants(active: Room? = room) {
+        val live = active ?: run {
+            _participants.value = emptyList()
+            return
+        }
+        val list = mutableListOf<ParticipantVideo>()
+        val localP = live.localParticipant
+        val localTrack = _screenVideo.value ?: _localVideo.value
+        list.add(
+            ParticipantVideo(
+                identity = localP.identity?.value ?: "local",
+                name = Session.username.value.ifEmpty { "You" },
+                videoTrack = localTrack,
+                isLocal = true,
+                isSpeaking = localP.isSpeaking,
+                isMuted = _snapshot.value.muted,
+            )
+        )
+
+        for ((_, remoteP) in live.remoteParticipants) {
+            val remoteTrack = remoteP.videoTrackPublications.firstNotNullOfOrNull { (pub, track) ->
+                if (pub.muted) null
+                else if (pub.source == Track.Source.SCREEN_SHARE || pub.source == Track.Source.CAMERA) track as? VideoTrack
+                else null
+            }
+            list.add(
+                ParticipantVideo(
+                    identity = remoteP.identity?.value ?: remoteP.name ?: "remote",
+                    name = remoteP.name?.ifEmpty { remoteP.identity?.value } ?: _snapshot.value.peer.ifEmpty { "Participant" },
+                    videoTrack = remoteTrack,
+                    isLocal = false,
+                    isSpeaking = remoteP.isSpeaking,
+                    isMuted = !remoteP.isMicrophoneEnabled,
+                )
+            )
+        }
+        _participants.value = list
+    }
+
+    private fun syncRemoteVideo(active: Room? = room) {
+        val live = active ?: return
+        val remote = live.remoteParticipants.values.firstNotNullOfOrNull { p ->
+            p.videoTrackPublications.firstNotNullOfOrNull { (pub, track) ->
+                if (pub.muted) null
+                else if (pub.source != Track.Source.SCREEN_SHARE) track as? VideoTrack else null
+            }
+        } ?: live.remoteParticipants.values.firstNotNullOfOrNull { p ->
+            p.videoTrackPublications.firstNotNullOfOrNull { (pub, track) ->
+                if (pub.muted) null else track as? VideoTrack
+            }
+        }
+        _remoteVideo.value = remote
+        syncParticipants(live)
     }
 
     private fun onRoomEvent(context: Context, event: RoomEvent) {
@@ -903,13 +1076,27 @@ object CallController {
                 if (track is VideoTrack && event.publication.source != Track.Source.SCREEN_SHARE) _remoteVideo.value = track
                 if (track is VideoTrack && event.publication.source == Track.Source.SCREEN_SHARE) _remoteVideo.value = track
                 if (event.publication.kind == Track.Kind.AUDIO) CallDevices.reapply(context, room)
+                syncRemoteVideo()
                 markConnected(context)
+            }
+            is RoomEvent.TrackUnsubscribed -> {
+                syncRemoteVideo()
             }
             is RoomEvent.ParticipantConnected -> {
                 remoteDrop?.cancel()
+                syncRemoteVideo()
                 markConnected(context)
             }
-            is RoomEvent.ParticipantDisconnected -> watchRemoteDrop(context)
+            is RoomEvent.ParticipantDisconnected -> {
+                syncRemoteVideo()
+                watchRemoteDrop(context)
+            }
+            is RoomEvent.ActiveSpeakersChanged -> {
+                syncParticipants()
+            }
+            is RoomEvent.ConnectionQualityChanged -> {
+                if (event.participant == room?.localParticipant) noteQuality(event.quality)
+            }
             is RoomEvent.Reconnecting -> {
                 remoteDrop?.cancel()
                 val phase = _snapshot.value.phase
@@ -922,23 +1109,31 @@ object CallController {
                 mediaTries = 0
                 mediaRecovering = false
                 reapplyMedia(context)
+                syncRemoteVideo()
                 markConnected(context)
             }
             is RoomEvent.TrackPublished -> {
                 if (event.publication.kind == Track.Kind.AUDIO) CallDevices.reapply(context, room)
-                if (event.participant != room?.localParticipant) return
-                val track = event.publication.track as? VideoTrack ?: return
-                if (event.publication.source == Track.Source.SCREEN_SHARE) _screenVideo.value = track
-                else _localVideo.value = track
+                if (event.participant == room?.localParticipant) {
+                    val track = event.publication.track as? VideoTrack
+                    if (track != null) {
+                        if (event.publication.source == Track.Source.SCREEN_SHARE) _screenVideo.value = track
+                        else _localVideo.value = track
+                    }
+                } else {
+                    syncRemoteVideo()
+                }
+                syncParticipants()
             }
             is RoomEvent.TrackMuted -> {
                 if (event.publication.source == Track.Source.CAMERA) {
                     if (event.participant == room?.localParticipant) {
                         if (!_snapshot.value.cameraOn) _localVideo.value = null
                     } else {
-                        _remoteVideo.value = null
+                        syncRemoteVideo()
                     }
                 }
+                syncParticipants()
             }
             is RoomEvent.TrackUnmuted -> {
                 val track = event.publication.track
@@ -946,16 +1141,18 @@ object CallController {
                     if (event.participant == room?.localParticipant) _localVideo.value = track
                     else _remoteVideo.value = track
                 }
+                syncParticipants()
             }
             is RoomEvent.TrackUnpublished -> {
                 if (event.publication.source == Track.Source.CAMERA) {
                     if (event.participant == room?.localParticipant) _localVideo.value = null
-                    else _remoteVideo.value = null
+                    else syncRemoteVideo()
                 }
                 if (event.publication.source == Track.Source.SCREEN_SHARE && event.participant == room?.localParticipant) {
                     _screenVideo.value = null
                     _snapshot.value = _snapshot.value.copy(sharing = false)
                 }
+                syncParticipants()
             }
             is RoomEvent.Disconnected -> {
                 if (event.reason == DisconnectReason.CLIENT_INITIATED) return
@@ -977,6 +1174,34 @@ object CallController {
         }
     }
 
+    private fun noteQuality(quality: ConnectionQuality) {
+        val picture = savedPicture
+        if (picture.mode != PictureMode.Auto) return
+        val ceiling = PictureControl.ceilingIndex(metered)
+        val worse = quality == ConnectionQuality.POOR || quality == ConnectionQuality.LOST
+        val better = quality == ConnectionQuality.EXCELLENT || quality == ConnectionQuality.GOOD
+        var next = picture.rung
+        if (worse) {
+            badStreak += 1
+            goodStreak = 0
+            if (badStreak >= 1 && picture.rung < PictureControl.rungs.lastIndex) next = picture.rung + 1
+        } else if (better) {
+            goodStreak += 1
+            badStreak = 0
+            if (goodStreak >= 2 && picture.rung > ceiling) next = picture.rung - 1
+        } else {
+            badStreak = 0
+            goodStreak = 0
+        }
+        if (next == picture.rung) return
+        badStreak = 0
+        goodStreak = 0
+        savedPicture = picture.copy(rung = next)
+        _snapshot.value = _snapshot.value.copy(picture = savedPicture)
+        val live = room ?: return
+        scope.launch { PictureControl.write(live, savedPicture, metered) }
+    }
+
     private fun markConnected(context: Context) {
         val current = _snapshot.value
         if (current.phase != CallPhase.Outgoing && current.phase != CallPhase.Joining && current.phase != CallPhase.Live) return
@@ -985,7 +1210,10 @@ object CallController {
         mediaTries = 0
         mediaRecovering = false
         if (current.phase != CallPhase.Live || current.status != "Connected") {
-            _snapshot.value = current.copy(phase = CallPhase.Live, status = "Connected")
+            val first = current.phase != CallPhase.Live
+            val at = if (current.connectedAt == 0L) System.currentTimeMillis() else current.connectedAt
+            _snapshot.value = current.copy(phase = CallPhase.Live, status = "Connected", connectedAt = at, picture = savedPicture)
+            if (first) SoundFx.playAnswer(context)
         }
         updateProximity(context)
         AirdTelecom.activate()
@@ -1078,6 +1306,7 @@ object CallController {
         val live = active ?: return
         if (!cameraOn) {
             _localVideo.value = null
+            syncParticipants(live)
             return
         }
         val pubs = live.localParticipant.videoTrackPublications
@@ -1087,6 +1316,7 @@ object CallController {
             if (pub.source != Track.Source.SCREEN_SHARE) track as? VideoTrack else null
         }
         if (camera != null) _localVideo.value = camera
+        syncParticipants(live)
     }
 
     private fun watchLocalVideo(live: Room, gen: Int) {
@@ -1112,7 +1342,8 @@ object CallController {
         mediaUrl = ""
         mediaToken = ""
         _pipClose.value = _pipClose.value + 1
-        _backgroundOnly.value = false
+        resetCallChrome()
+        _participants.value = emptyList()
         CallDevices.onRouteChanged = null
         CallDevices.release(context)
         AirdTelecom.end(telecomCause)
@@ -1129,7 +1360,6 @@ object CallController {
         val active = room
         room = null
         _remoteVideo.value = null
-        _localVideo.value = null
         _localVideo.value = null
         _screenVideo.value = null
         shareTrack = null
@@ -1166,7 +1396,6 @@ object CallController {
         val payload = JSONObject().put("type", type).put("conversation_id", conversationId).put("call_id", callId)
         if (!mode.isNullOrEmpty()) payload.put("mode", mode)
         if (AirdSocket.send(payload.toString())) return
-        // The socket is down. A lost decline or end leaves the other side ringing, so go over HTTP.
         val context = app ?: return
         scope.launch {
             repeat(4) { attempt ->
@@ -1189,6 +1418,31 @@ object CallController {
     private fun missedTitle(mode: String): String = if (mode == "video") "Missed video call" else "Missed voice call"
 
     private var ringWakeLock: android.os.PowerManager.WakeLock? = null
+    private var ringback: ToneGenerator? = null
+
+    private fun startRingback() {
+        stopRingback()
+        try {
+            val tone = ToneGenerator(AudioManager.STREAM_VOICE_CALL, 80)
+            ringback = tone
+            tone.startTone(ToneGenerator.TONE_SUP_RINGTONE)
+        } catch (_: Exception) {
+            ringback = null
+        }
+    }
+
+    private fun stopRingback() {
+        val tone = ringback
+        ringback = null
+        try {
+            tone?.stopTone()
+        } catch (_: Exception) {
+        }
+        try {
+            tone?.release()
+        } catch (_: Exception) {
+        }
+    }
 
     fun launchIncomingCallActivity(context: Context) {
         val current = _snapshot.value
@@ -1238,6 +1492,7 @@ object CallController {
     }
 
     private fun stopRing() {
+        stopRingback()
         try {
             ringer?.stop()
         } catch (_: Exception) {
@@ -1316,32 +1571,6 @@ object CallController {
     }
 
     private fun callNotificationId(conversationId: String): Int = ("call:$conversationId").hashCode()
-
-    private fun forgetDefaultCamera(participant: io.livekit.android.room.participant.LocalParticipant): Boolean {
-        try {
-            val field = participant.javaClass.getDeclaredField("defaultVideoTrack")
-            field.isAccessible = true
-            val cached = field.get(participant) as? LocalVideoTrack
-            if (cached != null) {
-                try {
-                    cached.stopCapture()
-                } catch (_: Exception) {
-                }
-                try {
-                    cached.stop()
-                } catch (_: Exception) {
-                }
-                try {
-                    cached.dispose()
-                } catch (_: Exception) {
-                }
-            }
-            field.set(participant, null)
-            return true
-        } catch (_: Exception) {
-            return false
-        }
-    }
 
     private var proximityWakeLock: android.os.PowerManager.WakeLock? = null
 

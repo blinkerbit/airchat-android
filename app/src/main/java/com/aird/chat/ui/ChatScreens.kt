@@ -54,6 +54,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.layout.onSizeChanged
@@ -67,6 +68,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import com.aird.chat.data.CollabRepository
 import com.aird.chat.data.ConversationPrefs
 import com.aird.chat.data.DraftStore
@@ -75,7 +77,10 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Forward
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.SelectAll
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Checklist
 import androidx.compose.material.icons.filled.Close
@@ -112,6 +117,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.snapshotFlow
@@ -134,14 +140,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.platform.LocalHapticFeedback
+import com.aird.designsystem.effects.SoundFx
+import com.aird.designsystem.haptics.LocalAirdHaptics
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.IntOffset
 import kotlin.math.abs
@@ -305,7 +311,6 @@ fun ChatHome(model: ChatViewModel = viewModel()) {
         if (active.isNotEmpty() && !wide) model.back()
         searchActive = true
     }
-    BackHandler(enabled = active.isNotEmpty() && !overlay) { model.back() }
     BackHandler(enabled = (searchActive || chatSearchActive) && !overlay) {
         searchActive = false
         searchQuery = ""
@@ -971,7 +976,7 @@ private fun ConversationList(
             items(shown, key = { it.id }) { conversation ->
                 val unread = conversation.unread > 0
                 val isOnline = conversation.online
-                val haptic = LocalHapticFeedback.current
+                val haptic = LocalAirdHaptics.current
                 var rowOrigin by remember(conversation.id) { mutableStateOf(Offset.Zero) }
                 val drag by rememberUpdatedState(onBubbleDrag)
                 val origin by rememberUpdatedState(rowOrigin)
@@ -1024,7 +1029,7 @@ private fun ConversationList(
                                     mode = "hold"
                                 }
                                 if (mode != "hold") return@awaitEachGesture
-                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                haptic.longPress()
                                 val held = origin + local
                                 drag(conversation.id, held, BubblePhase.Hold)
                                 var moved = false
@@ -1170,11 +1175,15 @@ private object ChatScrollStore {
 }
 
 @Composable
-fun ChatBubbleHost(conversationId: String) {
+fun ChatBubbleHost(
+    conversationId: String,
+    onOpenFullApp: (String) -> Unit = {},
+) {
     val context = LocalContext.current
     val model: ChatViewModel = viewModel()
     var signedIn by remember { mutableStateOf<Boolean?>(null) }
     LaunchedEffect(conversationId) {
+        com.aird.app.Startup.restore(context, fresh = false)
         val ok = Session.probe(context)
         signedIn = ok
         if (!ok || conversationId.isEmpty()) return@LaunchedEffect
@@ -1188,9 +1197,12 @@ fun ChatBubbleHost(conversationId: String) {
         }
     }
     when (signedIn) {
-        null -> Box(Modifier.fillMaxSize())
-        false -> Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Text("Open Aird to sign in")
+        null -> Box(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background))
+        false -> Box(
+            Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background),
+            contentAlignment = Alignment.Center,
+        ) {
+            Text("Open Aird to sign in", color = MaterialTheme.colorScheme.onBackground)
         }
         true -> {
             val conversations by model.conversations.collectAsState()
@@ -1214,11 +1226,18 @@ internal fun Thread(model: ChatViewModel, conversation: Conversation?, searchQue
     val me by Session.username.collectAsState()
 
     val conversationId = conversation?.id.orEmpty()
-    val listState = remember(conversationId) {
-        val saved = ChatScrollStore.get(conversationId)
-        val index = if (saved != null && saved.index < messages.size) saved.index else messages.lastIndex.coerceAtLeast(0)
-        val offset = if (saved != null && saved.index < messages.size) saved.offset else 0
-        LazyListState(index, offset)
+    val savedScroll = remember(conversationId) { ChatScrollStore.get(conversationId) }
+    val startIndex = if (savedScroll != null && savedScroll.index < messages.size) {
+        savedScroll.index
+    } else {
+        messages.lastIndex.coerceAtLeast(0)
+    }
+    val startOffset = if (savedScroll != null && savedScroll.index < messages.size) savedScroll.offset else 0
+    val listState = key(conversationId) {
+        rememberLazyListState(
+            initialFirstVisibleItemIndex = startIndex,
+            initialFirstVisibleItemScrollOffset = startOffset,
+        )
     }
     var draft by remember(conversationId) { mutableStateOf(DraftStore.get(conversationId)) }
     LaunchedEffect(draft, conversationId) {
@@ -1292,6 +1311,7 @@ internal fun Thread(model: ChatViewModel, conversation: Conversation?, searchQue
         if (ok && uri != null) sendUris(listOf(uri))
     }
     fun launchCapture(video: Boolean) {
+        AppLock.pauseLocking(45_000L)
         val uri = newCaptureUri(context, if (video) "mp4" else "jpg")
         cameraUri = uri
         if (video) takeVideo.launch(uri) else takePhoto.launch(uri)
@@ -1308,13 +1328,14 @@ internal fun Thread(model: ChatViewModel, conversation: Conversation?, searchQue
         sendUris(uris)
     }
     fun launchPhotos() {
+        AppLock.pauseLocking(45_000L)
         if (ActivityResultContracts.PickVisualMedia.isPhotoPickerAvailable(context)) {
             photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo))
         } else {
             picker.launch(arrayOf("image/*", "video/*"))
         }
     }
-    val haptic = LocalHapticFeedback.current
+    val haptic = LocalAirdHaptics.current
     val coroutineScope = rememberCoroutineScope()
     val loadingMore by model.loadingMore.collectAsState()
     val hasMore by model.hasMore.collectAsState()
@@ -1525,56 +1546,44 @@ internal fun Thread(model: ChatViewModel, conversation: Conversation?, searchQue
             )
         }
         if (selectedIds.isNotEmpty() || selecting) {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-            ) {
+            Column(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.surface)) {
                 Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
+                    IconButton(onClick = {
+                        selectedIds = emptySet()
+                        selecting = false
+                        selectNotice = ""
+                    }) { Icon(Icons.Default.Close, contentDescription = "Cancel") }
                     Text(
-                        "${selectedIds.size} selected",
-                        color = MaterialTheme.colorScheme.onPrimaryContainer,
-                        fontWeight = FontWeight.Bold,
+                        "${selectedIds.size}",
+                        style = MaterialTheme.typography.titleMedium,
+                        modifier = Modifier.weight(1f),
                     )
-                    Row {
-                        TextButton(onClick = {
-                            val ready = messages.filter {
-                                it.id in selectedIds && !it.pending && !it.failed && !it.id.startsWith("local-")
-                            }
-                            if (ready.isEmpty()) {
-                                selectNotice = "Wait until the message is sent"
-                            } else {
-                                selectNotice = ""
-                                forward = ready
-                            }
-                        }) {
-                            Text("Forward")
+                    IconButton(onClick = {
+                        val ready = filteredMessages.filter {
+                            !it.pending && !it.failed && !it.id.startsWith("local-")
+                        }.map { it.id }.toSet()
+                        selectedIds = ready
+                        selecting = ready.isNotEmpty()
+                    }) { Icon(Icons.Default.SelectAll, contentDescription = "Select all") }
+                    IconButton(onClick = {
+                        val ready = messages.filter {
+                            it.id in selectedIds && !it.pending && !it.failed && !it.id.startsWith("local-")
                         }
-                        TextButton(onClick = {
-                            val mine = messages.filter { it.id in selectedIds && (it.mine || it.id.startsWith("local-")) }
-                            if (mine.isEmpty()) {
-                                selectNotice = "Only messages you sent can be deleted"
-                            } else {
-                                selectNotice = ""
-                                confirmBulkDelete = true
-                            }
-                        }) {
-                            Text("Delete", color = MaterialTheme.colorScheme.error)
-                        }
-                        TextButton(onClick = {
-                            selectedIds = emptySet()
-                            selecting = false
+                        if (ready.isEmpty()) selectNotice = "Wait until the message is sent" else {
                             selectNotice = ""
-                        }) {
-                            Text("Cancel")
+                            forward = ready
                         }
-                    }
+                    }) { Icon(Icons.AutoMirrored.Filled.Forward, contentDescription = "Forward") }
+                    IconButton(onClick = {
+                        val mine = messages.filter { it.id in selectedIds && (it.mine || it.id.startsWith("local-")) }
+                        if (mine.isEmpty()) selectNotice = "Only messages you sent can be deleted" else {
+                            selectNotice = ""
+                            confirmBulkDelete = true
+                        }
+                    }) { Icon(Icons.Default.Delete, contentDescription = "Delete", tint = MaterialTheme.colorScheme.error) }
                 }
                 if (selectNotice.isNotEmpty()) {
                     Text(
@@ -1672,9 +1681,9 @@ internal fun Thread(model: ChatViewModel, conversation: Conversation?, searchQue
                         onEdit = { model.edit(message, it) },
                         onDelete = { model.delete(message) },
                         onReact = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            haptic.react()
+                            SoundFx.playReact(context)
                             reactBurst = it
-                            com.aird.designsystem.effects.SoundFx.playReact(context)
                             model.react(message, it)
                         },
                         onPin = { model.pin(message) },
@@ -1805,7 +1814,8 @@ internal fun Thread(model: ChatViewModel, conversation: Conversation?, searchQue
                 onSend = {
                     val text = draft.trim()
                     if (text.isEmpty()) return@Composer
-                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    haptic.send()
+                    SoundFx.playSend(context)
                     val replyId = reply?.id
                     draft = ""
                     DraftStore.set(conversationId, "")
@@ -1825,6 +1835,9 @@ internal fun Thread(model: ChatViewModel, conversation: Conversation?, searchQue
                     reply = null
                     panel = ""
                     model.attach(listOf(uri), caption, replyId, if (voice) "voice" else null)
+                },
+                onPickGif = { url, title ->
+                    model.sendGifUrl(url, title)
                 },
             )
                 }

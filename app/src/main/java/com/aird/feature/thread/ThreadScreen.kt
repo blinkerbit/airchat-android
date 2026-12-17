@@ -34,8 +34,8 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
+import com.aird.model.Option
+import com.aird.ui.OptionSheet
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -196,6 +196,7 @@ private fun ThreadTopBar(
         title = {
             Row(
                 Modifier
+                    .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
                     .clickable { navigator.openChatInfo(header.id) }
                     .padding(vertical = Spacing.xs, horizontal = Spacing.xs),
@@ -209,7 +210,7 @@ private fun ThreadTopBar(
                     group = header.group,
                 )
                 Spacer(Modifier.width(Spacing.md))
-                Column {
+                Column(Modifier.weight(1f)) {
                     Text(header.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     AnimatedContent(
                         targetState = header.status,
@@ -238,7 +239,7 @@ private fun ThreadTopBar(
             }
         },
         actions = {
-            if (header.request.isEmpty()) {
+            if (header.canCall) {
                 val call = rememberCallLauncher(header.id, header.name)
                 BounceIconButton(onClick = {
                     haptics.tick()
@@ -249,96 +250,41 @@ private fun ThreadTopBar(
                     call(false)
                 }) { Icon(Icons.Rounded.Call, contentDescription = "Voice call") }
             }
-            Box {
-                BounceIconButton(onClick = {
-                    haptics.tick()
-                    menu = true
-                }) { Icon(Icons.Rounded.MoreVert, contentDescription = "More options") }
-                DropdownMenu(expanded = menu, onDismissRequest = { menu = false }, shape = RoundedCornerShape(16.dp)) {
-                    DropdownMenuItem(
-                        text = { Text("Search") },
-                        leadingIcon = { Icon(Icons.Rounded.Search, null) },
-                        onClick = {
-                            menu = false
-                            onSearch()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (header.group) "Group info" else "Contact info") },
-                        leadingIcon = { Icon(Icons.Rounded.Info, null) },
-                        onClick = {
-                            menu = false
-                            navigator.openChatInfo(header.id)
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Media, files & links") },
-                        leadingIcon = { Icon(Icons.Rounded.PhotoLibrary, null) },
-                        onClick = {
-                            menu = false
-                            navigator.openGallery(header.id)
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Appearance") },
-                        leadingIcon = { Icon(Icons.Rounded.Palette, null) },
-                        onClick = {
-                            menu = false
-                            onAppearance()
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (header.muted) "Unmute" else "Mute") },
-                        leadingIcon = { Icon(if (header.muted) Icons.Rounded.NotificationsActive else Icons.Rounded.NotificationsOff, null) },
-                        onClick = {
-                            menu = false
-                            model.mute(!header.muted)
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text(if (sound) "Silence sound" else "Play sound") },
-                        leadingIcon = { Icon(if (sound) Icons.Rounded.MusicOff else Icons.Rounded.MusicNote, null) },
-                        onClick = {
-                            menu = false
-                            sound = !sound
-                            ConversationPrefs.setSoundEnabled(context, header.id, sound)
-                        },
-                    )
-                    if (!header.group && header.peer.isNotBlank()) {
-                        DropdownMenuItem(
-                            text = { Text("Enhanced secure chat") },
-                            leadingIcon = { Icon(Icons.Rounded.Lock, null) },
-                            onClick = {
-                                menu = false
-                                EnhancedSecureHub.reveal()
-                                EnhancedSecureHub.ensureStarted()
-                                EnhancedSecureHub.start(header.peer)
-                                navigator.openSecure()
-                            },
-                        )
-                    }
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text("Clear on this device") },
-                        leadingIcon = { Icon(Icons.Rounded.CleaningServices, null) },
-                        onClick = {
-                            menu = false
-                            model.clearLocalChat(header.id)
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Delete chat", color = colors.error) },
-                        leadingIcon = { Icon(Icons.Rounded.DeleteOutline, null, tint = colors.error) },
-                        onClick = {
-                            menu = false
-                            confirmDelete = true
-                        },
-                    )
-                }
-            }
+            BounceIconButton(onClick = {
+                haptics.tick()
+                menu = true
+            }) { Icon(Icons.Rounded.MoreVert, contentDescription = "More options") }
         },
         colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.surfaceContainer),
     )
+    if (menu) {
+        val options = buildList {
+            add(Option("search", "Search"))
+            add(Option("info", if (header.group) "Group info" else "Info"))
+            add(Option("media", "Media, files and links"))
+            add(Option("appearance", "Appearance"))
+            add(Option("mute", if (header.muted) "Unmute" else "Mute"))
+            add(Option("sound", if (sound) "Message sound off" else "Message sound"))
+            add(Option("clear", "Clear on this device", destructive = true))
+            add(Option("delete", "Delete", destructive = true))
+        }
+        OptionSheet(title = header.name, options = options, onDismiss = { menu = false }, onPick = { option ->
+            menu = false
+            when (option.id) {
+                "search" -> onSearch()
+                "info" -> navigator.openChatInfo(header.id)
+                "media" -> navigator.openGallery(header.id)
+                "appearance" -> onAppearance()
+                "mute" -> model.mute(!header.muted)
+                "sound" -> {
+                    sound = !sound
+                    ConversationPrefs.setSoundEnabled(context, header.id, sound)
+                }
+                "clear" -> model.clearLocalChat(header.id)
+                "delete" -> confirmDelete = true
+            }
+        })
+    }
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
